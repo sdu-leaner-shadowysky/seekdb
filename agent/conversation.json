@@ -1,0 +1,294 @@
+{
+  "schema_version": "seekdb-multimodal-final-conversation-v1",
+  "competition": "2026 OceanBase seekdb Final — 基于 seekdb 的图文混合检索与性能优化",
+  "branch": "2026competition_round_final_ch",
+  "language": "zh-CN",
+  "generated_at": "2026-12-05T17:08:00+08:00",
+  "security_sanitization": "已移除所有 SSH 密码、私钥路径及敏感凭证；保留脱敏后的实验记录、真实命令输出与代码提交脉络。",
+  "executive_summary": {
+    "goal": "在保持全部 8 个 multimodal_search mysqltest 用例 100% 通过、16 桶 Recall@10 >= 0.95 / NDCG@10 >= 0.90、并发快照审计 0 违规以及进程崩溃重启后 AI 列派生任务可立即恢复的前提下，系统性优化 seekdb 图文混合检索的吞吐（QPS）、P99 查询延迟和更新后向量就绪延迟。",
+    "methodology": "遵循『门禁先行 -> 基准建立 -> 量化剖析定位真瓶颈 -> 假设验证与 A/B 对比（负收益立即回退） -> 回归门禁与提交沉淀』的数据库内核研发闭环。",
+    "key_results": {
+      "mysqltest_gate": "8/8 PASS (cases=8, failed=0, success=True, 2.76s)",
+      "crash_recovery_sigkill": "模拟 RUNNING (state=2, eligible_ts=NOW()+300s) 任务后 SIGKILL 强杀并重启，恢复并完成向量回写耗时由 300s 降至 0.00s（重启就绪即完成）",
+      "reuse_conn_32t_qps": "285.6 QPS (Baseline) -> 906.1 QPS (Milestone A) -> 1,027.6 QPS (Milestone B) -> 1,347.2 QPS (Milestone C, 4.72x)",
+      "reuse_conn_32t_p99_ms": "153.2 ms -> 79.8 ms -> 61.9 ms -> 53.16 ms (-65.3%)",
+      "single_thread_weighted_avg_ms_128_queries": "14.16 ms -> 9.71 ms -> 7.31 ms -> 6.49 ms (2.18x)",
+      "update_ready_p99_ms": "176.15 ms -> 125.69 ms (-28.6%)",
+      "update_backlog_peak": "2 -> 0 (oldest_task_age_seconds=0)",
+      "quality_and_audit": "static 场景 passed=True，16 桶 Recall@10=1.00 / NDCG@10=1.00，并发快照审计 violations=0"
+    },
+    "commits": [
+      {
+        "sha": "0cd109e9e",
+        "title": "fix(multimodal): pass all 8 multimodal_search mysqltest cases"
+      },
+      {
+        "sha": "9059d587d",
+        "title": "perf(seekdb): unlock multi-core CPU quota, optimize AI worker concurrency, and fix crash/restart task recovery"
+      },
+      {
+        "sha": "3e5842e51",
+        "title": "perf(fts): add exact score-ordered top-K early termination for filtered TEXT RETRIEVAL SCAN"
+      },
+      {
+        "sha": "9b24dfa20",
+        "title": "perf(vector,json): skip redundant brute-force HNSW fallback rescan and cache constant JSON_CONTAINS candidate"
+      }
+    ]
+  },
+  "database_engineering_dimensions": [
+    {
+      "dimension": "SQL 解析与文件导入引擎 (File SQL: CSV / JSONL)",
+      "problem": "file_import_formats 用例中 CSV UNION/SET-QUERY 导入报 4070 Invalid data，JSONL 嵌套数组/对象字段报 1235 Not supported。",
+      "root_cause": "1) ObSelectResolver 在处理 set_query / union-to-values-table 后未同步填充 into_item->copy_header_names_；2) ob_file_scan_utils.cpp 的 read_json 仅处理标量类型，遇到 J_ARRAY / J_OBJECT 直接返回 OB_NOT_SUPPORTED。",
+      "solution": "在 ob_select_resolver.cpp 的三条 set-query 解析分支补齐 copy_header_names_；在 ob_file_scan_utils.cpp 中将嵌套 J_ARRAY / J_OBJECT 序列化为合法 JSON 字符串写入 VARCHAR 列。",
+      "files": [
+        "src/sql/resolver/dml/ob_select_resolver.cpp",
+        "src/sql/engine/basic/ob_file_scan_utils.cpp"
+      ]
+    },
+    {
+      "dimension": "AI 列语义、依赖追踪与事务回滚",
+      "problem": "typed_embedding_input 与 ai_dependency_rollback 两个用例失败：NULL/JSON 类型输入被拒、nullif 不在 AI 列表达式白名单、无关列 UPDATE 仍清空旧向量并重复入队。",
+      "root_cause": "1) AI_EMBED 类型推导仅允许字符串而拒绝 ObNullType/ObJsonType，且对空/NULL typed 输入仍发起 HTTP 请求；2) ob_ai_column_resolver.cpp 未放行 T_FUN_SYS_NULLIF；3) ob_dml_service.cpp 仅按列集合而非运行时 old_row vs new_row 实际值变化判断是否需要重算 AI 列。",
+      "solution": "扩展 AI_EMBED 类型校验与 OpenAI typed JSON 对象直传，跳过 NULL/空输入避免无效外部调用；允许 nullif 表达式；在 prepare_ai_column_row 与任务入队前比对依赖列和主键的运行时实际值，无变化时保留旧向量且不入队。",
+      "files": [
+        "src/sql/engine/expr/ob_expr_ai/ob_expr_ai_embed.cpp",
+        "src/sql/engine/expr/ob_expr_ai/ob_ai_func_utils.h",
+        "src/sql/engine/expr/ob_expr_ai/ob_ai_func_utils.cpp",
+        "src/sql/resolver/ddl/ob_ai_column_resolver.cpp",
+        "src/sql/engine/dml/ob_dml_service.cpp",
+        "src/observer/omt/ob_ai_service.cpp"
+      ]
+    },
+    {
+      "dimension": "异步派生任务队列并发与崩溃恢复 (ObAiService)",
+      "problem": "1) 进程强杀重启后，处于 RUNNING 状态的任务租约长达 AI_WORKER_LEASE_SECONDS=300s，导致恢复卡死 5 分钟；2) 高并发更新下 worker 吞吐受限、ready_p99_ms 偏高。",
+      "root_cause": "1) seekdb 为单节点引擎，进程重启后不存在存活的旧租约，却未在启动时回收孤儿 RUNNING (state=2) 任务；2) run1() 在 did_work=true 后仍无条件 ob_usleep(10ms)；3) 8 个 worker 线程同时执行 ORDER BY eligible_ts LIMIT 1 争抢同一行（惊群效应）；4) lock_ai_definition() 对 oceanbase.__all_ai_column 加 FOR UPDATE 排他锁，串行化所有同表回写事务；5) 每轮任务都新建并销毁 ObInnerSQLConnection 与独立 session。",
+      "solution": "1) 在 ObAiService 增加基于 SS_SERVING 门控和互斥锁的一次性启动恢复 ensure_startup_recovery_()，将 state=2 (RUNNING) 任务重置为 PENDING、lease_token=NULL、eligible_ts=NOW(6)；2) did_work=true 时取消 10ms 睡眠；3) 候选查询改为 LIMIT 32 去重后原子轮询分发消除惊群；4) lock_ai_definition 改为 LOCK IN SHARE MODE（与 DDL 写锁互斥、worker 写回并行）；5) 每个 worker 线程复用内部 SQL 连接，仅异常时重建。",
+      "files": [
+        "src/observer/omt/ob_ai_service.h",
+        "src/observer/omt/ob_ai_service.cpp"
+      ]
+    },
+    {
+      "dimension": "多核调度与可观测性剖析（区分客户端假瓶颈与内核真瓶颈）",
+      "problem": "12 核环境下 seekdb CPU 仅跑到 3.15 核，QPS 停在 285；放开核数限制后 REUSE_CONN 跃升至 906 QPS，但 FRESH_CONN 仍卡在 284 QPS。",
+      "root_cause": "1) ob_server_config.cpp 的 calc_default_server_cpu() 对 <=16 核机器硬限 cpu=3，人为限制了 worker 并发度；2) 通过 raw socket + pymysql 逐包计时 + cProfile 实证：seekdb 自身 ObMPConnect 仅耗时 0.439ms，真正吃掉 6.7ms/次的是评测机 conda 环境 pymysql 1.1.x 每次 connect() 同步调用 SSLContext.set_default_verify_paths() 重载系统 CA 证书并长期持有 Python GIL；3) 每连接 5+ 条 LOG_INFO 在 3 分钟内写出 233MB 日志。",
+      "solution": "1) 解除 calc_default_server_cpu() 人为降配，按可用核数满配；2) 避免被客户端 GIL 误导而在服务端过度设计 session 池，将研发精力精准投入 SQL 执行引擎；3) 降级正常登录 LOG_INFO 为 LOG_DEBUG。",
+      "files": [
+        "src/share/config/ob_server_config.cpp",
+        "src/observer/mysql/obmp_connect.cpp"
+      ]
+    },
+    {
+      "dimension": "全文检索 (FTS) 过滤 + Top-K 提前终止",
+      "problem": "joint/all 查询耗时 36.95ms，其中单条 route_fts (TEXT RETRIEVAL SCAN) 就占 18.11ms（无过滤推下 Top-K 仅 3.49ms）。",
+      "root_cause": "ObLogPlan::try_push_topn_into_text_retrieval_scan 只要发现表上有任意普通过滤条件（如 tenant_id/visibility/ACL），就完全放弃 Top-K 排序下推，导致倒排索引吐出全部匹配 doc_id 后执行 1,896 次随机回表（10 万行数据下将退化为数万次回表）。",
+      "solution": "在保留上层 TOP-N SORT 做精确 tie-break 的前提下，对带过滤条件的 DESC 相关性 Top-K 回表查询复用 DAS 层 ObDASSortCtDef 先在内存按 BM25 分数降序排列 (doc_id, score)，再流式回表并在 ObTableScanOp 维护大小为 K 的最小堆：一旦凑满 K 条通过全部过滤条件的行且当前批最小分数严格小于堆顶第 K 名分数，立即返回 OB_ITER_END。数学上 100% 等价于全量回表排序，零召回损失。",
+      "files": [
+        "src/sql/optimizer/ob_log_table_scan.h",
+        "src/sql/optimizer/ob_log_table_scan.cpp",
+        "src/sql/optimizer/ob_log_plan.cpp",
+        "src/sql/code_generator/ob_static_engine_cg.cpp",
+        "src/sql/engine/table/ob_table_scan_op.h",
+        "src/sql/engine/table/ob_table_scan_op.cpp"
+      ]
+    },
+    {
+      "dimension": "向量检索 (HNSW) 自适应执行与冗余回退修复",
+      "problem": "0.01pct / 0.1pct / 1pct 三档高选择性向量查询仅命中 1~9 行，却耗时 4.4~8.1ms（远高于纯全表过滤扫描的 1.66ms）。",
+      "root_cause": "ObDASHNSWScanIter::process_adaptor_state() 中的 empty_filter_fallback_ 逻辑只要看到返回行数 < limit（如 1 < 100），即使第一遍已经走了 go_brute_force_=true（已对全部满足过滤条件的行做过精确暴力距离计算，根本未走 HNSW 图搜索），仍会销毁结果并整表重扫、重算第二遍。",
+      "solution": "在 empty_filter_fallback_ 触发条件中增加 !go_brute_force_ 判断，单行精准修复消除 75% 向量查询（0.01pct/0.1pct/1pct）的 50% 冗余扫描与计算，REUSE_CONN 吞吐直接从 1,027.6 跃升至 1,305.8 QPS（+27.1%）。",
+      "files": [
+        "src/sql/das/iter/ob_das_hnsw_scan_iter.cpp"
+      ]
+    },
+    {
+      "dimension": "JSON_CONTAINS 表达式跨 Rust FFI 常量缓存",
+      "problem": "混合检索中权限与标签过滤频繁执行 JSON_CONTAINS(d.allowed_principals, '\"user:alice\"') 与 JSON_CONTAINS(d.tags, '\"0.1pct\"')，单次 joint 查询触发数千次求值。",
+      "root_cause": "ObExprJsonContains::eval_json_contains 每次求值都对常量候选参数 args_[1] 重新分配并跨 C++/Rust FFI 解析 rust::Box<common::json::Query>，随即销毁。",
+      "solution": "利用 ObExprJsonContains 已有的 need_rt_ctx()=true 机制，在 2 参数且 args_[1]->is_const_expr() 时于 ObExecContext 维度通过 ObJsonContainsCandidateCtx 缓存已解析的 rust::Box<common::json::Query>（每次查询执行独立生命周期，与 Plan Cache 完全兼容），使 JSON_CONTAINS 过滤扫描提速 ~16.5%，总体吞吐进一步提升至 1,347.2 QPS、P99 降至 53.16ms。",
+      "files": [
+        "src/sql/engine/expr/ob_expr_json_contains.cpp"
+      ]
+    }
+  ],
+  "negative_experiments_and_reverts": [
+    {
+      "id": "NEG-1",
+      "hypothesis": "单条 joint/all 路由手工加 /*+ INDEX(d idx_text_vec) */ 走 POST-ITERATIVE-FILTER 从 6.33ms 降到 3.14ms，因此尝试在 ObVectorIndexUtil::set_adaptive_try_path 降低 PRE-FILTER 阈值（row<=10, sel<=0.005）让更多查询默认走 POST-ITERATIVE-FILTER。",
+      "measured_result": "全量 16 桶压测显示 REUSE_CONN 从 906.1 QPS 暴跌至 401.7 QPS（-55.7%），P99 从 153ms 恶化至 287.7ms。",
+      "root_cause_analysis": "workload 中 75% 的查询属于 1pct / 0.1pct / 0.01pct 低选择性桶，POST-ITERATIVE-FILTER 逐行 vid->rowkey->data_table 点查后触发运行时回退到 PRE-FILTER，叠加空结果兜底重扫，反而做双倍工作。",
+      "decision": "立即 git checkout 回退 ob_vector_index_util.cpp，并由此顺藤摸瓜发现了真正导致 0.01pct/0.1pct/1pct 变慢的 go_brute_force_ 二次重扫 bug（最终带来 +27.1% 净收益）。"
+    },
+    {
+      "id": "NEG-2",
+      "hypothesis": "在 ObOptEstCostModel::cost_quals 中取消对 CNT_MATCH_EXPR 的 factor/=10 衰减，迫使带过滤条件的 FTS 查询优先选择 TEXT RETRIEVAL SCAN (idx_fts)。",
+      "measured_result": "0.01pct / 0.1pct / 1pct 三档 FTS 查询从 2.19~2.47ms（TABLE RANGE SCAN + JSON_CONTAINS 过滤后仅对 1~9 行做功能回查）退化为 16.11~17.58ms（TEXT RETRIEVAL SCAN 全量回表 1,896 行），导致 REUSE_CONN 从 906 QPS 降至 712.7 QPS。",
+      "root_cause_analysis": "cost_quals 的 factor 衰减恰恰表达了前置高选择性过滤（JSON_CONTAINS(tags)）筛掉 99%+ 行后功能回查的真实低成本；强制走 idx_fts 仅对高选择性 all 桶有利，而对低选择性桶严重负收益。",
+      "decision": "立即回退 ob_opt_est_cost_model.cpp，保留精确的过滤后 FTS Top-K 提前终止优化：既让 0.01pct/0.1pct/1pct 继续走 2.2ms 的主表范围扫描路径，又让 all 桶的 idx_fts 从 17.67ms 降至 11.24ms，最终 REUSE_CONN 突破 1,027.6 QPS。"
+    }
+  ],
+  "conversations": [
+    {
+      "turn": 1,
+      "role": "developer",
+      "phase": "setup_and_planning",
+      "content": "基于决赛赛题（基于 seekdb 的图文混合检索与性能优化），对齐上游 oceanbase/seekdb 的 2026-competition-final 分支到实际提测仓库 sdu-leaner-shadowysky/seeddb-26，创建工作分支 2026competition_round_final_ch，并制定第一轮开发计划：先跑通 8 个 multimodal_search mysqltest 门禁，再在 Linux 压测机上建立官方 run_throughput_stack 性能基线。"
+    },
+    {
+      "turn": 2,
+      "role": "agent",
+      "phase": "setup_and_planning",
+      "content": "完成仓库与分支对齐（基于 upstream/2026-competition-final @ c41d1c500 创建 2026competition_round_final_ch），输出第一轮开发计划（涵盖 File SQL 导入、typed AI_EMBED、AI 列依赖回滚、AI 异步任务恢复与混合检索性能剖析），并确定所有优化均落在 seekdb 内核源码内、绝不修改官方测试脚本。"
+    },
+    {
+      "turn": 3,
+      "role": "developer",
+      "phase": "environment_and_round1",
+      "content": "提供 Linux 编译与压测服务器，部署编译环境并验证 8 个 multimodal_search mysqltest 用例；定位并修复所有失败用例。"
+    },
+    {
+      "turn": 4,
+      "role": "agent",
+      "phase": "environment_and_round1",
+      "content": "配置好 Bazel 9.3.0 与预编译依赖（增量编译 7~37s），逐一修复 4 个失败用例的内核根因（CSV set-query header 缺失、JSONL 嵌套对象/数组不支持、AI_EMBED NULL/JSON typed 输入与 nullif 白名单、UPDATE 运行时依赖值未变更仍重算 AI 列），提交 0cd109e9e 并实测 8/8 mysqltest 全部通过（2.8s）。"
+    },
+    {
+      "turn": 5,
+      "role": "developer",
+      "phase": "baseline_and_cpu_scaling",
+      "content": "在当前 12 核机器上跑官方 run_throughput_stack.py 基线，同时评估升级到更高核数 CPU（如 AMD EPYC 9654）是否能提升效率，定位 CPU 利用率上不去的原因。"
+    },
+    {
+      "turn": 6,
+      "role": "agent",
+      "phase": "baseline_and_cpu_scaling",
+      "content": "官方基线测得 static=285.60 QPS (P99=142.07ms)、update=290.95 QPS (P99=158.51ms, ready_p99_ms=174.40ms, backlog=2)，但 seekdb 仅用到 3.15/12 核。定位到 ob_server_config.cpp 中 calc_default_server_cpu() 对 <=16 核机器硬性限核为 3；解除限核后，REUSE_CONN 32 并发下 seekdb 吃满 11.10/12 核，QPS 从 285 跃升至 906.1 QPS（3.18x）。"
+    },
+    {
+      "turn": 7,
+      "role": "developer",
+      "phase": "deep_profiling_conn_vs_query",
+      "content": "发现放开核数后 REUSE_CONN 涨到 906 QPS，但 FRESH_CONN 仍卡在 284 QPS（单线程 connect 耗时 8.33ms）。要求不要凭猜测改服务端 session 池，先精确拆解 8.33ms 的真实去向。"
+    },
+    {
+      "turn": 8,
+      "role": "agent",
+      "phase": "deep_profiling_conn_vs_query",
+      "content": "通过 raw socket 握手计时、pymysql 逐包插桩与 cProfile 剖析证伪了服务端登录瓶颈假设：TCP=0.134ms、初始握手=0.108ms、seekdb ObMPConnect=0.439ms、SET NAMES=0.109ms，而 pymysql 1.1.x 在 Connection.__init__ 中每次都调用 SSLContext.set_default_verify_paths() 耗时 6.7ms 且占住 GIL。由此避免无效改造，直接转向 AI worker 崩溃恢复与 SQL 执行引擎主战场。"
+    },
+    {
+      "turn": 9,
+      "role": "developer",
+      "phase": "milestone_a_ai_worker_and_recovery",
+      "content": "针对赛题第 3 条『进程重启后待处理派生任务应能恢复』与更新就绪延迟优化，审查 ob_ai_service.cpp，实现启动期孤儿 RUNNING 任务立即回收、消除 10ms 固定睡眠与 8 线程 LIMIT 1 惊群、解除 __all_ai_column 写回排他锁串行化，并编写 SIGKILL 强杀恢复测试严格验证。"
+    },
+    {
+      "turn": 10,
+      "role": "agent",
+      "phase": "milestone_a_ai_worker_and_recovery",
+      "content": "实现 Milestone A（提交 9059d587d）：首轮 SIGKILL 测试捕获到两点关键细节——必须等 GCTX.status_==SS_SERVING 再做恢复更新，以及 AI_COLUMN_TASK_STATE_RUNNING 枚举值为 2（非 1）。修正后实测：构造 state=2 且 eligible_ts=NOW()+300s 的任务并 SIGKILL 强杀重启，seekdb 重启就绪后 0.00s 内即完成恢复与向量回写；8/8 mysqltest 全过，压测中 backlog 峰值由 2 降至 0。"
+    },
+    {
+      "turn": 11,
+      "role": "developer",
+      "phase": "milestone_b_fts_topk_and_reverts",
+      "content": "对 16 个（路由 x 选择性）查询桶做细粒度耗时与执行计划剖析，定位 joint 查询占总耗时 60%+ 的主因，并按 A/B 实测数据严格取舍每一个优化。"
+    },
+    {
+      "turn": 12,
+      "role": "agent",
+      "phase": "milestone_b_fts_topk_and_reverts",
+      "content": "拆解发现两处关键现象：1) 带过滤条件的 FTS Top-100 查询因未下推排序，触发 1,896 次随机回表（17.67ms vs 无过滤 3.49ms）；2) 尝试强制 POST-ITERATIVE-FILTER（401.7 QPS）和取消 cost_quals 的 MATCH 因子衰减（712.7 QPS）在 16 桶混合负载下均为负收益，立即回退。随后实现精确的过滤后 FTS Top-K 提前终止（ObDASSortCtDef 预排序 + ObTableScanOp 最小堆分数阈值早停，提交 3e5842e51），8/8 mysqltest 全过，REUSE_CONN 突破 1,027.6 QPS、P99 降至 79.82ms。"
+    },
+    {
+      "turn": 13,
+      "role": "developer",
+      "phase": "milestone_c_hnsw_and_json_contains",
+      "content": "继续追查 0.01pct/0.1pct/1pct 三档向量查询仅返回 1~9 行却耗时 4.4~8.1ms 的异常，以及 JSON_CONTAINS 跨 Rust FFI 的逐行开销，形成 Milestone C 并跑全量回归。"
+    },
+    {
+      "turn": 14,
+      "role": "agent",
+      "phase": "milestone_c_hnsw_and_json_contains",
+      "content": "定位并修复 ObDASHNSWScanIter::process_adaptor_state 中 go_brute_force_=true 仍误触发 empty_filter_fallback_ 二次全表重扫的缺陷（单行修复 !go_brute_force_ 让 REUSE_CONN 从 1,027.6 跃升至 1,305.8 QPS，+27.1%）；并在 ObExprJsonContains 中缓存常量候选 rust::Box<Query>（提交 9b24dfa20）。最终 8/8 mysqltest 全过，REUSE_CONN 达 1,347.2 QPS（4.72x 基线）、P99 降至 53.16ms、单线程 128 查询加权均耗降至 6.49ms、update ready_p99_ms 降至 125.69ms、static 全 16 桶 passed=True。"
+    },
+    {
+      "turn": 15,
+      "role": "developer",
+      "phase": "submission_prep",
+      "content": "整理开发者视角的完整对话与实验证据记录至 agent/conversation.json，与当前通过全部验证的代码版本一同提交到 2026competition_round_final_ch 分支，准备首次官方提测。"
+    }
+  ],
+  "experiments": [
+    {
+      "id": "E01",
+      "stage": "Round 1 Gate",
+      "command": "python3 tools/deploy/mysqltest.py run --seekdb build/bin/src/observer/seekdb --base-dir /tmp/mt_base --work-dir /tmp/mt_work --suite multimodal_search",
+      "result": "slice 0 finished: cases=8, failed=0, success=True (2.8s)"
+    },
+    {
+      "id": "E02",
+      "stage": "Round 1 Official Baseline",
+      "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py --binary build/bin/src/observer/seekdb",
+      "result": "static: QPS=285.60, P99=142.07ms, Recall=1.00, violations=0, RSS=544MiB; update: QPS=290.95, P99=158.51ms, ready_p99_ms=174.40ms, commits=20/20, backlog_peak=2, seekdb_cores=3.15/12"
+    },
+    {
+      "id": "E03",
+      "stage": "Milestone A — CPU Cap Removal A/B",
+      "command": "python3 /tmp/profile_ab.py (32 threads, 128 real searches.jsonl)",
+      "result": "REUSE_CONN: QPS=906.1 (3.18x), avg=34.60ms, seekdb_cores=11.10/12; FRESH_CONN: QPS=284.3, avg=111.00ms, seekdb_cores=3.42; SELECT_1: QPS=10647.4"
+    },
+    {
+      "id": "E04",
+      "stage": "FRESH_CONN Root-Cause Isolation (cProfile + Packet Trace)",
+      "command": "python3 /tmp/profile_conn_phases.py && python3 /tmp/cprof_conn.py",
+      "result": "raw tcp=0.134ms, initial_hs=0.108ms, ObMPConnect=0.439ms, SET NAMES=0.109ms; pymysql _create_ssl_ctx/set_default_verify_paths=6.67ms/connect (83% of client connect time)"
+    },
+    {
+      "id": "E05",
+      "stage": "Milestone A — SIGKILL Crash Recovery Test",
+      "command": "python3 /tmp/test_ai_restart_recovery.py",
+      "result": "Before SIGKILL task table: ((2, 299),) -> SIGKILLed seekdb -> seekdb restarted & ready in 2.01s -> PASS! Orphaned RUNNING(+300s) task recovered & populated in 0.00s! vec=[1,0.25,0.5,0.75]"
+    },
+    {
+      "id": "E06",
+      "stage": "Negative Experiment — Force HNSW POST-ITERATIVE-FILTER (Reverted)",
+      "command": "python3 /tmp/profile_buckets.py && python3 /tmp/profile_ab.py",
+      "result": "Weighted avg regressed 14.08ms -> 16.81ms; REUSE_CONN regressed 906.1 -> 401.7 QPS (P99=287.67ms). Reverted immediately."
+    },
+    {
+      "id": "E07",
+      "stage": "Negative Experiment — Remove cost_quals factor on CNT_MATCH_EXPR (Reverted)",
+      "command": "python3 /tmp/test_fts_selective.py",
+      "result": "0.01pct: IDX_FTS=17.58ms vs FULL_SCAN=2.23ms (7.9x); 0.1pct: 16.46ms vs 2.19ms (7.5x); 1pct: 16.11ms vs 2.47ms (6.5x). Reverted cost_quals change."
+    },
+    {
+      "id": "E08",
+      "stage": "Milestone B — Filtered FTS Exact Top-K Early Termination",
+      "command": "python3 /tmp/test_fts_breakdown.py && python3 /tmp/profile_buckets.py && python3 /tmp/profile_ab.py",
+      "result": "FTS top100+vis: 17.67ms -> 11.24ms; joint/all: 36.95ms -> 30.32ms; Weighted avg: 14.16ms -> 9.71ms; REUSE_CONN: 1027.6 QPS, P99=79.82ms; 8/8 mysqltest PASS."
+    },
+    {
+      "id": "E09",
+      "stage": "Milestone C-1 — Fix HNSW go_brute_force_ Double Scan",
+      "command": "python3 /tmp/profile_buckets.py && python3 /tmp/profile_ab.py",
+      "result": "Weighted avg: 9.71ms -> 7.31ms; text_text/0.1pct: 4.36ms -> 2.50ms; joint/0.1pct: 17.05ms -> 10.39ms; REUSE_CONN: 1027.6 -> 1305.8 QPS (+27.1%), P99=61.91ms."
+    },
+    {
+      "id": "E10",
+      "stage": "Milestone C-2 — Cache Constant JSON_CONTAINS Candidate + Full Verification",
+      "command": "python3 /tmp/test_json_contains_cost.py && python3 /tmp/profile_buckets.py && python3 /tmp/profile_ab.py && mysqltest (8/8) && run_throughput_stack.py",
+      "result": "tags JC scan: 1.66ms -> 1.39ms; Weighted avg: 7.31ms -> 6.49ms; REUSE_CONN: 1347.2 QPS (4.72x baseline), P99=53.16ms; 8/8 mysqltest PASS (2.76s); static passed=True (16 buckets Recall=1.0/NDCG=1.0, 0 audit violations); update ready_p99_ms=125.69ms (-28.6%), backlog=0."
+    }
+  ],
+  "next_iteration_plan": [
+    "根据首次官方提测榜单的 static/update 细分指标（尤其大表规模下的 HNSW 索引扫描与 FTS 比例）决定后续优化优先级。",
+    "候选方向 1：为 ObExprJsonContains 实现向量化批处理 eval_batch_func_，进一步降低大表过滤 CPU 开销。",
+    "候选方向 2：优化 joint 查询中 checked CTE 的连接策略（避免对大规模 docs 表误选 HASH OUTER JOIN + TABLE FULL SCAN）。",
+    "候选方向 3：在大数据集（10 万行级）场景下进一步校准 HNSW PRE-FILTER 与 POST-ITERATIVE-FILTER 的自适应切换代价模型。"
+  ]
+}
