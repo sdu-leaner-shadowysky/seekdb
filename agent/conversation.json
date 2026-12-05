@@ -1,9 +1,9 @@
 {
-  "schema_version": "seekdb-multimodal-final-conversation-v1",
+  "schema_version": "seekdb-multimodal-final-conversation-v2",
   "competition": "2026 OceanBase seekdb Final — 基于 seekdb 的图文混合检索与性能优化",
   "branch": "2026competition_round_final_ch",
   "language": "zh-CN",
-  "generated_at": "2026-12-05T17:08:00+08:00",
+  "generated_at": "2026-12-05T19:55:00+08:00",
   "security_sanitization": "已移除所有 SSH 密码、私钥路径及敏感凭证；保留脱敏后的实验记录、真实命令输出与代码提交脉络。",
   "executive_summary": {
     "goal": "在保持全部 8 个 multimodal_search mysqltest 用例 100% 通过、16 桶 Recall@10 >= 0.95 / NDCG@10 >= 0.90、并发快照审计 0 违规以及进程崩溃重启后 AI 列派生任务可立即恢复的前提下，系统性优化 seekdb 图文混合检索的吞吐（QPS）、P99 查询延迟和更新后向量就绪延迟。",
@@ -289,6 +289,256 @@
     "根据首次官方提测榜单的 static/update 细分指标（尤其大表规模下的 HNSW 索引扫描与 FTS 比例）决定后续优化优先级。",
     "候选方向 1：为 ObExprJsonContains 实现向量化批处理 eval_batch_func_，进一步降低大表过滤 CPU 开销。",
     "候选方向 2：优化 joint 查询中 checked CTE 的连接策略（避免对大规模 docs 表误选 HASH OUTER JOIN + TABLE FULL SCAN）。",
-    "候选方向 3：在大数据集（10 万行级）场景下进一步校准 HNSW PRE-FILTER 与 POST-ITERATIVE-FILTER 的自适应切换代价模型。"
-  ]
+    "候选方向 3：在大数据集（10 万行级）场景下进一步校准 HNSW PRE-FILTER 与 POST-ITERATIVE-FILTER 的自适应切换代价模型。",
+    "若官方隐藏数据规模显著大于 2000 行/4 维，重新用隐藏规模 A/B M1a（JSON_CONTAINS 零拷贝）与 M2（HNSW 缓冲），不能引用本轮 dev 结果。",
+    "FTS 方向：先建立 TABLE RANGE SCAN + 功能回查 与 TEXT RETRIEVAL SCAN 的可校准代价模型，用 16 桶选择性数据验证，避免重复第一轮 NEG-2 的低选择性回退。",
+    "官方口径提升的瓶颈在 harness fresh connect（32T 587 QPS 上限）与每请求 8 次 SQL 往返；服务端可优先尝试 SET/START/ROLLBACK 的语句级快速路径，但必须先做语句级服务端占比测量。",
+    "继续保留 harness 隔离（sitecustomize backlog=128）与 CSV CRLF 规范化作为测试前置条件，报告时同时给出隔离前/后数字。"
+  ],
+  "round2": {
+    "round": 2,
+    "stage": "round-2 plan execution on the 96-core remote test machine",
+    "code_base": "2026competition_round_final_ch @ dcdec1e5c017a9928cf8f03f30b72a69f28bbdbe (code unchanged in this round)",
+    "environment": {
+      "server": "region-42.seetacloud.com:48419, 96 vCPU (2x24c/2t Xeon 8255C), 375 GiB RAM",
+      "python": "/root/miniconda3/envs/py311/bin/python, PyMySQL 1.2.4 (pymysql.__version__ 2.2.8)",
+      "harness": "tests/performance/multimodal_search/run_throughput_stack.py with the in-repo 2000-row/4-dim development fixture",
+      "isolation": "PYTHONPATH=/root/autodl-tmp/pysite with sitecustomize.py setting socketserver.TCPServer.request_queue_size=128; official files untouched"
+    },
+    "executive_summary": {
+      "goal": "Execute the round-2 plan: re-establish a scoreable official baseline, then implement and A/B the planned kernel optimizations, reverting every non-repeatable gain.",
+      "root_cause_of_round1_baseline_failures": "All query failures were ConnectionResetError at ~1.01-1.05 s between the benchmark client and the Python database adapter, not seekdb SQL errors. During a run, /proc/net/netstat ListenOverflows/ListenDrops rose by 80 and TCPTimeouts by 59. Raising the adapter HTTP accept backlog (ThreadingHTTPServer default request_queue_size=5 to 128) via a test-machine sitecustomize made the same harness pass with error_rate=0.",
+      "scoreable_baseline": {
+        "static_qps": 290.95,
+        "static_p99_ms": 145.2,
+        "update_qps": 282.5,
+        "update_p99_ms": 158.55,
+        "update_ready_p99_ms": 224.09,
+        "query_error_rate": 0.0,
+        "performance_passed": true,
+        "score": 573.45,
+        "quality": "6/6 checkpoints passed; 16 buckets Recall@10=1.00, NDCG@10=1.00"
+      },
+      "experiments_executed": [
+        "M1a: JSON_CONTAINS target-document zero-copy in C++ + Rust bridge - implemented, 8/8 gate passed, official A/B neutral (564.75/581.65 vs 573.45), microbenchmark 0-3% slower; reverted.",
+        "M3: filtered FTS Top-K batch clamp to K+1 with fallback - implemented, 8/8 gate passed, FTS microbenchmark 20.594 vs 20.195 ms, no gain; reverted after EXPLAIN showed the harness route plans as TABLE RANGE SCAN with functional MATCH lookup rather than TEXT RETRIEVAL SCAN.",
+        "M2: HNSW 160KB arena vid buffer - analyzed and deliberately not implemented: arena allocation is an O(1) bump and initializes nothing, so the claimed 1-2% had no measurable mechanism."
+      ],
+      "final_state": "Round-1 code retained unchanged; final binary rebuilt from dcdec1e5c content; final 8/8 mysqltest PASS; final isolated official run: static 291.2 QPS, update 291.3 QPS, score 582.5, error_rate=0, performance_passed=true. The round deliverable is the M0 root cause, the scoreable baseline, the plan and this evidence record."
+    },
+    "database_engineering_dimensions": [
+      {
+        "dimension": "Harness-side HTTP accept queue vs database kernel error attribution",
+        "problem": "Official harness reported query_error_rate 0.0864%/0.1551% and performance_passed=false; round-1 records had treated the earlier 285 QPS as a database baseline.",
+        "root_cause": "The adapter is a default ThreadingHTTPServer (socketserver.TCPServer.request_queue_size=5); throughput.py opens a new HTTP connection per request; at 32-thread closed-loop load the accept queue overflows, and the client sees ConnectionResetError after ~1 s. The adapter evidence/errors.jsonl was empty (no 500/SQL errors) and all 14 failures were text_image/image_image, the fastest buckets (highest connection churn).",
+        "evidence": "window-*/requests.jsonl: 14/11,591 failures, all ConnectionResetError, latency 1.01-1.05 s, queue_ms < 0.004 ms. /proc/net/netstat sampled every 2 s: ListenOverflows/ListenDrops 569->649 (+80), TCPTimeouts 453->512 (+59). With request_queue_size=128 the counters stayed flat and the harness passed with error_rate=0.",
+        "resolution": "Test-machine isolation via sitecustomize + PYTHONPATH (official files untouched); report both isolated and unisolated numbers. This is a harness limitation, not a seekdb defect."
+      },
+      {
+        "dimension": "Official-harness fixed cost decomposition (where the 285-290 QPS actually goes)",
+        "problem": "Even after removing resets, official QPS stayed near 290 and did not reflect the round-1 REUSE_CONN gain of 1347 QPS.",
+        "root_cause": "Each search opens a fresh pymysql connection; the client-side connect dominates. Measured 32-thread capacities: fresh connect+SELECT 1 = 587 QPS (avg 53.74 ms), reused SELECT 1 = 12,894 QPS (2.45 ms), SET = 18,824 QPS (1.68 ms), START TRANSACTION WITH CONSISTENT SNAPSHOT + SELECT + rollback = 4,873 QPS (6.51 ms per 3 statements). 32-thread fresh search decomposed to connect 41.70 ms (37.1%) + SET/snapshot/rollback 55.80 ms (49.7%) + query 14.79 ms (13.2%).",
+        "evidence": "Per-search phase profile and sql_latency_32t.py outputs; connect-only 803 QPS vs real search 285 QPS on the first measurement.",
+        "resolution": "Official QPS is harness-bound; query-level micro-optimizations can move it by <1%. Kernel gains must be reported separately in REUSE_CONN and query microbenchmarks, and cannot be extrapolated to the official score."
+      },
+      {
+        "dimension": "JSON_CONTAINS target-document zero-copy (M1a)",
+        "problem": "ObExprJsonContains parses the target datum through new_query, which calls Query::from_binary(input.to_vec()), copying the whole binary JSON document per row; only the constant candidate was cached in round 1.",
+        "implementation": "Split get_native_json_query into get_native_json_data (evaluate/extract raw JSON bytes/type) and build_native_json_query; in eval_json_contains, for 2-argument JSON_BIN targets, call a new Rust bridge contains_document_bytes(&[u8], &Query) that builds BinaryDocument<&[u8]> from borrowed bytes and calls compare::contains_with, removing the to_vec copy while keeping BinaryDocument validation. 3-argument/path and text-JSON shapes keep the old path.",
+        "measured_result": "8/8 mysqltest passed; official static 283.4/289.0 QPS, update 281.35/292.65 (scores 564.75/581.65) vs baseline 573.45 - inside run-to-run noise. JSON_CONTAINS microbenchmark on the same instance: tags_0.1pct 1.417 vs 1.375 ms, acl_alice 1.352 vs 1.343 ms, tags_and_acl 1.734 vs 1.694 ms. Per-bucket query: text_text/0.01pct 2.80 (base 2.88), text_text/all 6.10 (6.36), joint/0.01pct 10.40 (10.73), joint/all 37.81 (36.72).",
+        "decision": "Reverted. The eliminated copy is negligible for the small dev documents, and the new call path showed no repeatable gain."
+      },
+      {
+        "dimension": "FTS route plan shape: TEXT RETRIEVAL SCAN vs TABLE RANGE SCAN + functional MATCH",
+        "problem": "The filtered FTS Top-K early-termination optimization from round 1 assumes the plan uses TEXT RETRIEVAL SCAN and that try_push_topn_into_text_retrieval_scan sets filtered_tr_topk_*.",
+        "finding": "For the actual harness SQL (tenant_id=1 AND (visibility=public OR JSON_CONTAINS(allowed_principals,...)) AND MATCH(...) ORDER BY distance DESC, doc_id LIMIT 100), EXPLAIN shows: TOP-N SORT over TABLE RANGE SCAN d, EST.ROWS=754, has_functional_lookup=true, is_index_back=false. The MATCH score is computed by a per-row functional lookup, not by the inverted index scan, so filtered_tr_topk_* is never set and neither the round-1 early stop nor M3 applies to this shape.",
+        "evidence": "/root/autodl-tmp/explain_fts.py EXPLAIN output; FTS microbenchmark 20.195 ms for 100 rows at 2000 rows total.",
+        "consequence": "A safe cost-model change would need a calibrated FTS-vs-table-scan cost model. Round-1 NEG-2 already showed that blunt removal of the MATCH factor/10 regressed low-selectivity buckets (906.1 -> 712.7 QPS), so this was not attempted in round 2."
+      },
+      {
+        "dimension": "Filtered FTS Top-K batch clamp (M3)",
+        "problem": "The round-1 early-stop logic examines scores only after a whole batch is fetched; a large capacity (e.g. 256) does unnecessary index-back work when K=100.",
+        "implementation": "When has_filtered_tr_topk && filtered_tr_topk_limit_>0 && batch_size > 2*limit, clamp the first scan batch to limit+1; if fewer than K valid scores are found in that batch, fall back to the original batch size for subsequent batches.",
+        "measured_result": "8/8 mysqltest passed. FTS microbenchmark: 20.594 ms (M3) vs 20.195 ms (baseline), no gain. EXPLAIN explains why: the harness FTS route is a TABLE RANGE SCAN, so has_filtered_tr_topk is false and the clamp is a no-op.",
+        "decision": "Reverted."
+      },
+      {
+        "dimension": "HNSW brute-force vid buffer (M2)",
+        "problem": "Each PRE-FILTER scan allocates MAX_HNSW_BRUTE_FORCE_SIZE*8 = 160 KB from an arena allocator, far more than the ~1000 rows per tenant.",
+        "analysis": "ObArenaAllocator allocation is an O(1) pointer bump and the buffer is not initialized. There is no measurable CPU mechanism behind the planned 1-2% gain; shrinking it adds an overflow risk if row_count_ is underestimated.",
+        "decision": "Not implemented; no dead code kept."
+      },
+      {
+        "dimension": "Dataset manifest line-ending packaging issue",
+        "problem": "validate_plan aborts with input checksum/path mismatch for append-0-7.csv, append-1-5.csv and base/documents.csv.",
+        "root_cause": "The committed CSV blobs are LF-normalized while manifest.json hashes the CRLF/csv-normalized bytes. Applying the existing /tmp/fix_csv_crlf.py (csv.reader/csv.writer, lineterminator=\\r\\n) yields exactly the manifest hashes (259/260/268315 bytes).",
+        "resolution": "Test-machine working-tree normalization only; files are not committed and manifest is not changed. This is a snapshot packaging defect, reproducible from a clean clone."
+      }
+    ],
+    "experiments": [
+      {
+        "id": "R2-E01",
+        "stage": "M0 unisolated run 1",
+        "command": "python3 tests/performance/multimodal_search/run_throughput_stack.py --binary build/bin/src/observer/seekdb",
+        "result": "static QPS=286.05 P99=155.47ms error_rate=0.000864; update QPS=286.40 P99=167.91ms ready_p99=1128.71ms error_rate=0.001551; passed=false. 14/11,591 failures all ConnectionResetError ~1.03s; quality 16 buckets 1.00/1.00."
+      },
+      {
+        "id": "R2-E02",
+        "stage": "M0 unisolated run 2 + netstat sampling",
+        "command": "same harness with /proc/net/netstat sampling every 2s",
+        "result": "static QPS=290.8, update QPS=286.1, passed=false; ListenOverflows/ListenDrops 569->649 (+80), TCPTimeouts 453->512 (+59)."
+      },
+      {
+        "id": "R2-E03",
+        "stage": "M0 isolated baseline",
+        "command": "PYTHONPATH=/root/autodl-tmp/pysite python3 run_throughput_stack.py",
+        "result": "static QPS=290.95 P99=145.20ms; update QPS=282.50 P99=158.55ms ready_p99=224.09ms; error_rate=0; performance_passed=true; score=573.45; ListenOverflows/TCPTimeouts flat."
+      },
+      {
+        "id": "R2-E04",
+        "stage": "M1a build + functional gate",
+        "command": "python build.py build ... seekdb; mysqltest --suite multimodal_search",
+        "result": "build 122.259s, binary 1,160,641,344 bytes; cases=8 failed=0 success=True."
+      },
+      {
+        "id": "R2-E05",
+        "stage": "M1a official A/B (two runs)",
+        "command": "isolated run_throughput_stack.py with M1a binary",
+        "result": "run1 static 283.4 / update 281.35 (score 564.75); run2 static 289.0 / update 292.65 (score 581.65); baseline 573.45. No repeatable gain."
+      },
+      {
+        "id": "R2-E06",
+        "stage": "M1a JSON_CONTAINS microbenchmark",
+        "command": "jc_micro.py on build/mm-regression-instance, 50 iterations after warmup",
+        "result": "M1a vs baseline: tags_0.1pct 1.417 vs 1.375ms; acl_alice 1.352 vs 1.343ms; tags_and_acl 1.734 vs 1.694ms; path_case 1.635 vs 1.647ms."
+      },
+      {
+        "id": "R2-E07",
+        "stage": "M1a per-bucket query timing",
+        "command": "profile_round2.py (single thread, reused connection, 5 samples)",
+        "result": "text_text/0.01pct 2.80ms (base 2.88), text_text/all 6.10 (6.36), joint/0.01pct 10.40 (10.73), joint/all 37.81 (36.72)."
+      },
+      {
+        "id": "R2-E08",
+        "stage": "M3 build + functional gate",
+        "command": "build.py + mysqltest",
+        "result": "build success (34 actions); cases=8 failed=0."
+      },
+      {
+        "id": "R2-E09",
+        "stage": "M3 FTS microbenchmark",
+        "command": "fts_micro.py, 50 iterations",
+        "result": "M3 20.594ms (p50 20.428) vs baseline 20.195ms (p50 19.995); no gain."
+      },
+      {
+        "id": "R2-E10",
+        "stage": "FTS plan-shape diagnosis",
+        "command": "EXPLAIN of the harness FTS route",
+        "result": "TOP-N SORT over TABLE RANGE SCAN d, EST.ROWS=754, has_functional_lookup=true, is_index_back=false; filtered_tr_topk path inactive."
+      },
+      {
+        "id": "R2-E11",
+        "stage": "Harness component capacity @32 threads",
+        "command": "sql_latency_32t.py on the loaded instance",
+        "result": "SELECT 1 12,894 QPS (2.45ms); SET 18,824 QPS (1.68ms); snapshot START+SELECT+rollback 4,873 QPS (6.51ms); fresh connect+SELECT 1 587 QPS (53.74ms)."
+      },
+      {
+        "id": "R2-E12",
+        "stage": "Final state verification",
+        "command": "revert M1a/M3 to dcdec1e5c content, rebuild, final mysqltest, final isolated harness",
+        "result": "baseline binary rebuilt (34 actions); final 8/8 PASS; final isolated official run: static 291.2 / update 291.3 QPS, score 582.5, error_rate=0, performance_passed=true."
+      }
+    ],
+    "negative_experiments_and_reverts": [
+      {
+        "id": "R2-NEG-1",
+        "hypothesis": "Passing the target JSON datum bytes directly to Rust and building BinaryDocument<&[u8]> removes one full-document copy per JSON_CONTAINS row and speeds filtered scans.",
+        "measured_result": "Official A/B neutral (564.75/581.65 vs 573.45); JSON_CONTAINS microbenchmark 0-3% slower; per-bucket query mixed (-3% in 3 buckets, +3% in joint/all).",
+        "root_cause_analysis": "The dev fixture documents are tiny (tags arrays and mostly empty ACL arrays); the to_vec copy is smaller than the added call-path overhead, and BinaryDocument::new validation remains in both paths.",
+        "decision": "Reverted all four files; patch archived at F:/Oceanbase/_agent_tools/m1a_json_contains.patch. No code kept."
+      },
+      {
+        "id": "R2-NEG-2",
+        "hypothesis": "Clamping the first filtered FTS Top-K scan batch to K+1 reduces unnecessary index-back and lets early termination fire earlier.",
+        "measured_result": "FTS microbenchmark 20.594 vs 20.195ms; no improvement.",
+        "root_cause_analysis": "EXPLAIN shows the harness FTS route uses TABLE RANGE SCAN + functional MATCH lookup, not TEXT RETRIEVAL SCAN; filtered_tr_topk_limit_/score_ are never set, so the clamp is a no-op. The round-1 early stop also does not apply to this plan shape.",
+        "decision": "Reverted both files."
+      },
+      {
+        "id": "R2-NEG-3",
+        "hypothesis": "Shrinking the 160KB HNSW brute-force vid arena buffer to min(MAX, row_count+batch) reduces memory and initialization cost.",
+        "measured_result": "Not run; arena allocation is O(1) and uninitialized, so no measurable CPU mechanism exists at the 1000-row/tenant scale.",
+        "decision": "Not implemented; would only add overflow risk."
+      }
+    ],
+    "conversations": [
+      {
+        "turn": 16,
+        "role": "developer",
+        "phase": "round2_setup",
+        "content": "要求推送 learning report 提交，随后执行第二轮开发计划；开发接近完成后编写 agent/conversation.json。"
+      },
+      {
+        "turn": 17,
+        "role": "agent",
+        "phase": "round2_setup",
+        "content": "核实 origin/2026-competition-final 已包含 26f779c3d（push 返回 Everything up-to-date），把工作区切回 2026competition_round_final_ch（dcdec1e5c），并启动 M0 官方 harness 探针（后台运行 + /proc/net/netstat 采样）。"
+      },
+      {
+        "turn": 18,
+        "role": "agent",
+        "phase": "m0_root_cause",
+        "content": "发现 14 条失败全部是 ConnectionResetError≈1.03s；第二次运行期间 ListenOverflows/ListenDrops +80、TCPTimeouts +59；用 PYTHONPATH sitecustomize 把测试机 TCPServer.request_queue_size 调到 128 后同一 harness 通过，error=0，score=573.45。判定为 harness HTTP accept queue 溢出，不是 seekdb SQL 错误。"
+      },
+      {
+        "turn": 19,
+        "role": "agent",
+        "phase": "m1a_json_contains",
+        "content": "实现 JSON_CONTAINS 目标零拷贝（get_native_json_data/build_native_json_query + Rust contains_document_bytes）；8/8 通过；官方 A/B 564.75/581.65 vs 573.45，微基准 0-3% 更慢；按计划回退。"
+      },
+      {
+        "turn": 20,
+        "role": "agent",
+        "phase": "m3_fts_clamp",
+        "content": "实现 FTS Top-K batch clamp（K+1，失败自动回退原批量）；8/8 通过；FTS 微基准 20.594 vs 20.195ms 无收益；EXPLAIN 发现 harness FTS route 走 TABLE RANGE SCAN + functional MATCH，filtered_tr_topk 根本不生效；回退。"
+      },
+      {
+        "turn": 21,
+        "role": "agent",
+        "phase": "m2_analysis_and_final",
+        "content": "复核 M2 HNSW 缓冲：arena O(1) 分配且不初始化，无可测机制，决定不实施。还原后重建 baseline 二进制，最终 8/8 通过，整理第二轮计划与 conversation 记录。"
+      }
+    ],
+    "artifacts": {
+      "plan": "agent/development-plan-round2.md",
+      "m1a_patch_archive": "F:/Oceanbase/_agent_tools/m1a_json_contains.patch (local test tooling, not part of the repository)",
+      "remote_logs": [
+        "/root/autodl-tmp/m0_probe.log",
+        "/root/autodl-tmp/m0_probe_patched.log",
+        "/root/autodl-tmp/m1a_gate.log",
+        "/root/autodl-tmp/m1a_harness.log",
+        "/root/autodl-tmp/fts_micro.py",
+        "/root/autodl-tmp/explain_fts.py",
+        "/root/autodl-tmp/sql_latency_32t.py"
+      ]
+    },
+    "submission_state": {
+      "code_commit": "dcdec1e5c017a9928cf8f03f30b72a69f28bbdbe (round-1 code, unchanged by round 2)",
+      "branch": "2026competition_round_final_ch",
+      "final_gate": "8/8 mysqltest PASS on the reverted baseline binary",
+      "official_baseline_isolated": "score 573.45 (static 290.95, update 282.50), performance_passed=true",
+      "note": "The round-2 experiments did not produce a repeatable dev-workload kernel gain. The main reusable results are the harness root cause, the scoreable baseline, and the FTS plan-shape finding. Code and conversation materials must be submitted at the same commit version.",
+      "final_official_run": {
+        "static_qps": 291.2,
+        "static_p99_ms": 146.49,
+        "update_qps": 291.3,
+        "update_p99_ms": 166.26,
+        "update_ready_p99_ms": 213.94,
+        "query_error_rate": 0.0,
+        "performance_passed": true,
+        "score": 582.5,
+        "out_dir": "/tmp/mm-stack-_g4gyz0f/benchmark"
+      }
+    }
+  }
 }
