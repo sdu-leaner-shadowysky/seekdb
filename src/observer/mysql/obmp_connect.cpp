@@ -18,7 +18,6 @@
 
 #include "observer/ob_server_runtime_access.h"
 #include "share/rc/ob_server_runtime.h"
-#include "util/easy_mod_stat.h"
 #include "observer/mysql/obmp_connect.h"
 #include "rpc/ob_sql_request_operator.h"
 #include "observer/ob_server.h"
@@ -109,7 +108,7 @@ int ObMPConnect::deserialize()
       LOG_DEBUG("database name", K(hsr_.get_database()));
     }
     // get_user_tenant() is an earlier consumer of the same Rust login view and
-    // ObMPConnect is the final one, but neither releases it: nio_commit_request
+    // ObMPConnect is the final one, but neither releases it: oceanbase::nio::commit_request
     // frees unclaimed login metadata when the request completes, making commit
     // the single owner instead of a comment-enforced "last consumer releases"
     // protocol spread across three files.
@@ -176,9 +175,10 @@ int ObMPConnect::init_connect_process(ObString &init_sql,
   int ret = OB_SUCCESS;
   ObSEArray<ObString, 4> queries;
   ObArenaAllocator allocator(ObModIds::OB_SQL_PARSER);
-  ObParser parser(allocator, session.get_sql_mode(), session.get_charsets4parser());
+  ObParser parser(allocator, session.get_sql_mode());
   ObMPParseStat parse_stat;
-  if (OB_SUCC(parser.split_multiple_stmt(init_sql, queries, parse_stat))) {
+  ret = parser.split_multiple_stmt(init_sql, queries, parse_stat);
+  if (OB_SUCC(ret)) {
     if (OB_UNLIKELY(0 == queries.count())) {
       ret = OB_ERR_UNEXPECTED;
     }
@@ -258,7 +258,6 @@ int ObMPConnect::process()
       ok_param.affected_rows_ = 0;
       const int login_warning_buf_len = 50;
       char login_warning[login_warning_buf_len];
-      int tmp_ret = OB_SUCCESS;
       login_warning[0] = '\0';
       ok_param.message_ = login_warning;
       if (OB_FAIL(send_ok_packet(*session, ok_param))) {
@@ -746,15 +745,22 @@ int ObMPConnect::set_client_version(ObSMConnection &conn)
     char buff[OB_MAX_VERSION_LENGTH];
     memset(buff, 0, OB_MAX_VERSION_LENGTH);
     int64_t cur_item = 0;
-    for (int64_t i = 0; cur_item != VERSION_ITEM && i < length; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && cur_item != VERSION_ITEM && i < length; ++i) {
       if (client_version_str[i] == '.') {
         ++cur_item;
       }
       if (cur_item != VERSION_ITEM) {
-        buff[i] = client_version_str[i];
+        // Keep the parsed prefix terminated even when the peer sends an
+        // oversized component. A suffix after the third dot is still ignored.
+        if (i >= OB_MAX_VERSION_LENGTH - 1) {
+          ret = OB_INVALID_ARGUMENT;
+        } else {
+          buff[i] = client_version_str[i];
+        }
       }
     }
-    if (OB_FAIL(ObVersionParser::get_version(buff, conn.client_version_))) {
+    if (OB_FAIL(ret)) {
+    } else if (OB_FAIL(ObVersionParser::get_version(buff, conn.client_version_))) {
     } else {/*do nothing*/}
   }
   return ret;

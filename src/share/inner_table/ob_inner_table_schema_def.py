@@ -71,9 +71,6 @@
 #      * Real table name placeholder: # 12393: __all_virtual_virtual_long_ops_status_mysql_sys_agent
 #      * Base table name placeholder: # 15009: __all_virtual_sql_audit
 #      * Real table name placeholder: # 15009: ALL_VIRTUAL_SQL_AUDIT
-#    - Example 3: def_table_schema(**gen_sys_agent_virtual_table_def('15111', all_def_keywords['__all_routine_param']))
-#      * Base table name placeholder: # 15111: __all_routine_param
-#      * Real table name placeholder: # 15111: ALL_VIRTUAL_ROUTINE_PARAM_SYS_AGENT
 # 5. Index table placeholder requirements TABLE_NAME should be used as follows: base table (data table) name, index name (index_name), actual index table name
 #    For example: 100001 The placeholder method for the index table can be:
 #       * # 100001: __idx_3_idx_data_table_id
@@ -1602,7 +1599,6 @@ def_table_schema(
       ('dba_message', 'varchar:OB_MAX_ERROR_MSG_LEN', 'true'),
       ('parent_task_id', 'int', 'false', 0),
       ('trace_id', 'varchar:OB_MAX_TRACE_ID_BUFFER_SIZE', 'true'),
-      ('published_schema_version', 'int', 'false', '-1')
                      ]
   )
 
@@ -1637,7 +1633,6 @@ def_table_schema(
     ('ddl_stmt_str', 'longtext', 'true'),
     ('ret_code', 'int', 'false', '0'),
     ('message', 'longtext', 'true'),
-    ('published_schema_version', 'int', 'false', '-1'),
     ('schedule_info', 'longtext', 'true')
                    ]
   )
@@ -1679,33 +1674,6 @@ all_column_usage_def = dict(
 
 def_table_schema(**all_column_usage_def)
 
-def_table_schema(
-  owner = 'linlin.xll',
-  table_name     = '__all_job',
-  table_id       = '1062',
-  table_type     = 'SYSTEM_TABLE',
-  gm_columns     = ['gmt_create', 'gmt_modified'],
-  rowkey_columns = [
-    ('job', 'int', 'false')
-  ],
-  normal_columns = [
-    ('lowner', 'varchar:OB_MAX_DATABASE_NAME_LENGTH', 'false'),
-    ('powner', 'varchar:OB_MAX_DATABASE_NAME_LENGTH', 'false'),
-    ('cowner', 'varchar:OB_MAX_DATABASE_NAME_LENGTH', 'false'),
-    ('last_date', 'timestamp', 'true'),
-    ('this_date', 'timestamp', 'true'),
-    ('next_date', 'timestamp', 'false'),
-    ('total', 'int', 'true', '0'),
-    ('interval#', 'varchar:200', 'false'),
-    ('failures', 'int', 'true', '0'),
-    ('flag', 'int', 'false'),
-    ('what', 'varchar:4000', 'true'),
-    ('nlsenv', 'varchar:4000', 'true'),
-    ('charenv', 'varchar:4000', 'true'),
-    ('scheduler_flags', 'int', 'true', '0'),
-    ('exec_env', 'varchar:OB_MAX_PROC_ENV_LENGTH', 'true')
-                   ]
-  )
 
 
 
@@ -2302,41 +2270,8 @@ def_table_schema(
 
 # __wr_sql_plan_aux_key2snapshot # removed
 
-def_table_schema(
-  owner = 'youchuan.yc',
-  table_name = '__ft_dict_ik_utf8',
-  table_id = '1116',
-  table_type = 'SYSTEM_TABLE',
-    gm_columns = [],
-    rowkey_columns = [
-    ('word', 'varchar:2048')
-  ],
-  normal_columns = []
-  )
-
-def_table_schema(
-  owner = 'youchuan.yc',
-  table_name = '__ft_stopword_ik_utf8',
-  table_id = '1117',
-  table_type = 'SYSTEM_TABLE',
-    gm_columns = [],
-    rowkey_columns = [
-    ('word', 'varchar:2048')
-  ],
-  normal_columns = []
-  )
-
-def_table_schema(
-  owner = 'youchuan.yc',
-  table_name = '__ft_quantifier_ik_utf8',
-  table_id = '1118',
-  table_type = 'SYSTEM_TABLE',
-    gm_columns = [],
-    rowkey_columns = [
-    ('word', 'varchar:2048')
-  ],
-  normal_columns = []
-  )
+# 1116–1118: retired UTF-8 IK dictionary, stopword, and quantifier tables.
+# The analyzer uses bundled dictionaries.
 
 # 534: __ft_dict_ik_gbk
 # 535: __ft_stopword_ik_gbk
@@ -2465,6 +2400,26 @@ all_objauth_mysql_def = dict(
 def_table_schema(**all_objauth_mysql_def)
 def_table_schema(**gen_history_table_def(1134, all_objauth_mysql_def))
 
+all_property_graph_def = dict(
+    owner = 'wangyunlai.wyl',
+    table_name = '__all_property_graph',
+    table_id = '1135',
+    table_type = 'SYSTEM_TABLE',
+    gm_columns = ['gmt_create', 'gmt_modified'],
+    rowkey_columns = [('graph_id', 'int')],
+    is_cluster_private = False,
+    meta_record_in_sys = False,
+    normal_columns = [
+        ('database_id', 'int', 'false'),
+        ('define_user_id', 'int', 'false'),
+        ('name', 'varchar:OB_MAX_TABLE_NAME_LENGTH', 'false'),
+        ('definition', 'longblob', 'false')
+    ]
+)
+def_table_schema(**all_property_graph_def)
+def_table_schema(**gen_history_table_def(1136, all_property_graph_def))
+
+
 
 # Reserved position (placeholder before this line)
 # Placeholder suggestion for this section: Use actual table names for placeholders
@@ -2488,9 +2443,6 @@ def_table_schema(**gen_history_table_def(1134, all_objauth_mysql_def))
 #      * Real table name placeholder: # 12393: __all_virtual_virtual_long_ops_status_mysql_sys_agent
 #      * Base table name placeholder: # 15009: __all_virtual_sql_audit
 #      * Real table name placeholder: # 15009: ALL_VIRTUAL_SQL_AUDIT
-#    - Example 3: def_table_schema(**gen_sys_agent_virtual_table_def('15111', all_def_keywords['__all_routine_param']))
-#      * Base table name placeholder: # 15111: __all_routine_param
-#      * Real table name placeholder: # 15111: ALL_VIRTUAL_ROUTINE_PARAM_SYS_AGENT
 # 5. Index table placeholder requirements TABLE_NAME should be used as follows: base table (data table) name, index name (index_name), actual index table name
 #    For example: 100001 The placeholder method for the index table can be:
 #       * # 100001: __idx_3_idx_data_table_id
@@ -2888,7 +2840,6 @@ def_table_schema(
       ('object_status', 'int'),
       ('rule_name', 'varchar:256'),
       ('is_in_pc', 'bool'),
-      ('erase_time', 'timestamp'),
       ('compile_time', 'uint'),
       ('pl_evict_version', 'int'),
       ('first_get_plan_time', 'int'),
@@ -2979,24 +2930,7 @@ def_table_schema(
   ('memstore_limit', 'int')
   ],  )
 
-def_table_schema(
-  owner = 'fengshuo.fs',
-  table_name     = '__all_virtual_concurrency_object_pool',
-  table_id       = '11019',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns     = [],
-  rowkey_columns = [
-  ],
-
-  normal_columns = [
-  ('free_list_name', 'varchar:OB_MAX_SYS_PARAM_VALUE_LENGTH'),
-  ('allocated', 'int'),
-  ('in_use', 'int'),
-  ('count', 'int'),
-  ('type_size', 'int'),
-  ('chunk_count', 'int'),
-  ('chunk_byte_size', 'int')
-  ],  )
+# 11019: __all_virtual_concurrency_object_pool # removed
 
 # 11020: __all_virtual_sesstat # removed
 
@@ -3019,8 +2953,6 @@ def_table_schema(
   ('total_size', 'int', 'false'),
   ('used_size', 'int', 'false'),
   ('free_size', 'int', 'false'),
-  ('is_disk_valid', 'int', 'false'),
-  ('disk_error_begin_ts', 'int', 'false'),
   ('allocated_size', 'int', 'false')
   ],  )
 
@@ -3145,26 +3077,7 @@ def_table_schema(**gen_iterate_core_inner_table_def(11035, '__all_virtual_core_a
 
 def_table_schema(**gen_iterate_core_inner_table_def(11036, '__all_virtual_core_column_table', 'VIRTUAL_TABLE', all_column_def))
 
-def_table_schema(
-  owner = 'nijia.nj',
-  table_name     = '__all_virtual_memory_info',
-  table_id       = '11037',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns     = [],
-  rowkey_columns = [
-  ('ctx_id', 'int'),
-  ('label', 'varchar:OB_MAX_CHAR_LENGTH')
-  ],
-
-  normal_columns = [
-  ('ctx_name', 'varchar:OB_MAX_CHAR_LENGTH'),
-  ('mod_type', 'varchar:OB_MAX_CHAR_LENGTH'),
-  ('mod_id', 'int'),
-  ('mod_name', 'varchar:OB_MAX_CHAR_LENGTH'),
-  ('hold', 'int'),
-  ('used', 'int'),
-  ('count', 'int')
-  ],  )
+# 11037: __all_virtual_memory_info removed (allocator-specific diagnostics)
 
 def_table_schema(
     owner = 'fyy280124',
@@ -3386,24 +3299,7 @@ def_table_schema(
 
 # 11076: __all_virtual_tenant_disk_stat # abandoned in 4.0
 
-def_table_schema(
-  owner = 'chaser.ch',
-  table_name     = '__all_virtual_io_stat',
-  table_id       = '11080',
-  table_type     = 'VIRTUAL_TABLE',
-  gm_columns     = [],
-  rowkey_columns = [
-      ],
-
-  normal_columns = [
-      ('fd', 'int', 'false'),
-      ('disk_type', 'varchar:OB_MAX_DISK_TYPE_LENGTH'),
-      ('sys_io_up_limit_in_mb', 'int'),
-      ('sys_io_bandwidth_in_mb', 'int'),
-      ('sys_io_low_watermark_in_mb', 'int'),
-      ('sys_io_high_watermark_in_mb', 'int'),
-      ('io_bench_result', 'varchar:OB_MAX_IO_BENCH_RESULT_LENGTH')
-  ],  )
+# 11080: __all_virtual_io_stat # removed (always-empty virtual table; ID reserved)
 
 
 def_table_schema(
@@ -3431,30 +3327,7 @@ def_table_schema(
   )
 
 
-def_table_schema(
-  owner = 'nijia.nj',
-  table_name     = '__all_virtual_server_object_pool',
-  table_id       = '11084',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns     = [],
-  rowkey_columns = [
-      ('object_type', 'varchar:OB_MAX_SYS_PARAM_VALUE_LENGTH'),
-      ('arena_id', 'int')
-  ],
-
-  normal_columns = [
-      ('lock', 'int'),
-      ('borrow_count', 'int'),
-      ('return_count', 'int'),
-      ('miss_count', 'int'),
-      ('miss_return_count', 'int'),
-      ('free_num', 'int'),
-      ('last_borrow_ts', 'int'),
-      ('last_return_ts', 'int'),
-      ('last_miss_ts', 'int'),
-      ('last_miss_return_ts', 'int'),
-      ('next', 'int')
-  ],  )
+# 11084: __all_virtual_server_object_pool # removed (always-empty virtual table; ID reserved)
 
 def_table_schema(
   owner = 'shanyan.g',
@@ -3525,26 +3398,7 @@ def_table_schema(
     ("schema_count", 'int')
                    ],  )
 
-def_table_schema(
-  owner = 'nijia.nj',
-  table_name     = '__all_virtual_memory_context_stat',
-  table_id       = '11094',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns = [],
-  rowkey_columns = [
-  ],
-
-  normal_columns = [
-    ('entity', 'varchar:128'),
-    ('p_entity', 'varchar:128'),
-    ('hold', 'bigint:20'),
-    ('malloc_hold', 'bigint:20'),
-    ('malloc_used', 'bigint:20'),
-    ('arena_hold', 'bigint:20'),
-    ('arena_used', 'bigint:20'),
-    ('create_time', 'timestamp'),
-    ('location', 'varchar:512')
-  ],  )
+# 11094: __all_virtual_memory_context_stat # removed (always-empty virtual table; ID reserved)
 
 def_table_schema(
   owner = 'nijia.nj',
@@ -3772,56 +3626,23 @@ def_table_schema(
       ('execute_time', 'int')
                      ],  )
 
-def_table_schema(
-    owner             = 'jianyun.sjy',
-    table_name        = '__all_virtual_io_calibration_status',
-    table_id          = '11113',
-    table_type        = 'VIRTUAL_TABLE',
-    gm_columns        = [],
-    rowkey_columns    = [],
-    normal_columns    = [
-      ('storage_name',  'varchar:1024'),
-      ('status',        'varchar:256'),
-      ('start_time',    'timestamp'),
-      ('finish_time',   'timestamp')
-  ],    )
+# 11113: __all_virtual_io_calibration_status # removed calibration placeholder; ID reserved
+
+# 11114: __all_virtual_io_benchmark # removed always-empty benchmark; ID reserved
 
 def_table_schema(
     owner             = 'jianyun.sjy',
-    table_name        = '__all_virtual_io_benchmark',
-    table_id          = '11114',
-    table_type        = 'VIRTUAL_TABLE',
-    gm_columns        = [],
-    rowkey_columns    = [],
-    normal_columns    = [
-      ('storage_name',  'varchar:1024'),
-      ('mode',          'varchar:256'),
-      ('size',          'int'),
-      ('iops',          'int'),
-      ('mbps',          'int'),
-      ('latency',       'int')
-  ],    )
-
-
-def_table_schema(
-    owner             = 'jianyun.sjy',
-    table_name        = '__all_virtual_io_quota',
+    table_name        = '__all_virtual_io_stat',
     table_id          = '11115',
     table_type        = 'VIRTUAL_TABLE',
     gm_columns        = [],
     rowkey_columns    = [],
     normal_columns    = [
-      ('group_id',      'int'),
+      ('module_id',     'int'),
       ('mode',          'varchar:256'),
       ('size',          'int'),
-      ('min_iops',      'int'),
-      ('max_iops',      'int'),
-      ('real_iops',     'int'),
-      ('min_mbps',      'int'),
-      ('max_mbps',      'int'),
-      ('real_mbps',     'int'),
-      ('schedule_us',   'int'),
-      ('io_delay_us',   'int'),
+      ('iops',          'int'),
+      ('mbps',          'int'),
       ('total_us',      'int')
     ],    )
 
@@ -3860,34 +3681,6 @@ def_table_schema(
       ('insert_row_cnt', 'int'),
       ('update_row_cnt', 'int'),
       ('delete_row_cnt', 'int')
-  ],  )
-
-def_table_schema(
-  owner = 'jianyun.sjy',
-  table_name = '__all_virtual_ddl_sim_point',
-  table_id = '11118',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns = [],
-  rowkey_columns = [],
-  normal_columns = [
-    ('sim_point_id', 'int'),
-    ('sim_point_name', 'varchar:1024'),
-    ('sim_point_description', 'varchar:OB_MAX_CHAR_LENGTH'),
-    ('sim_point_action', 'varchar:OB_MAX_CHAR_LENGTH')
-  ],
-  )
-
-def_table_schema(
-  owner = 'jianyun.sjy',
-  table_name = '__all_virtual_ddl_sim_point_stat',
-  table_id = '11119',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns = [],
-  rowkey_columns = [],
-  normal_columns = [
-    ('ddl_task_id', 'int'),
-    ('sim_point_id', 'int'),
-    ('trigger_count', 'int')
   ],  )
 
 # 11120: __all_virtual_res_mgr_sysstat # removed
@@ -4358,25 +4151,7 @@ def_table_schema(
 
 # 12120: __all_virtual_sequence_object_history # removed (single-tenant: iterate VT mechanism deleted)
 
-def_table_schema(
-    owner = 'yongle.xh',
-    table_name    = '__all_virtual_raid_stat',
-    table_id      = '12121',
-    table_type = 'VIRTUAL_TABLE',
-    gm_columns = [],
-    rowkey_columns = [
-    ],
-    normal_columns = [
-      ('disk_idx', 'int'),
-      ('install_seq', 'int'),
-      ('data_num', 'int'),
-      ('parity_num', 'int'),
-      ('create_ts', 'int'),
-      ('finish_ts', 'int'),
-      ('alias_name', 'varchar:MAX_PATH_SIZE'),
-      ('status', 'varchar:OB_STATUS_LENGTH'),
-      ('percent', 'int')
-  ],  )
+# 12121: __all_virtual_raid_stat # removed (always-empty virtual table; ID reserved)
 
 # 12122: __all_virtual_server_log_meta # abandoned in 4.0
 
@@ -4698,54 +4473,7 @@ def_table_schema(
 # 12195: __all_virtual_constraint_column_history # removed (single-tenant: iterate VT mechanism deleted)
 
 
-def_table_schema(
-  owner = 'xiaochu.yh',
-  table_name     = '__all_virtual_files',
-  table_id       = '12196',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns = [],
-  rowkey_columns = [],
-  normal_columns = [
-    ('FILE_ID','bigint:4','false','0'),
-    ('FILE_NAME','varchar:64','true','NULL'),
-    ('FILE_TYPE','varchar:20','false',''),
-    ('TABLESPACE_NAME','varchar:64','true','NULL'),
-    ('TABLE_CATALOG','varchar:64','false',''),
-    ('TABLE_SCHEMA','varchar:64','true','NULL'),
-    ('TABLE_NAME','varchar:64','true','NULL'),
-    ('LOGFILE_GROUP_NAME','varchar:64','true','NULL'),
-    ('LOGFILE_GROUP_NUMBER','bigint:4','true','NULL'),
-    ('ENGINE','varchar:64','false',''),
-    ('FULLTEXT_KEYS','varchar:64','true','NULL'),
-    ('DELETED_ROWS','bigint:4','true','NULL'),
-    ('UPDATE_COUNT','bigint:4','true','NULL'),
-    ('FREE_EXTENTS','bigint:4','true','NULL'),
-    ('TOTAL_EXTENTS','bigint:4','true','NULL'),
-    ('EXTENT_SIZE','bigint:4','false','0'),
-    ('INITIAL_SIZE','uint','true','NULL'),
-    ('MAXIMUM_SIZE','uint','true','NULL'),
-    ('AUTOEXTEND_SIZE','uint','true','NULL'),
-    ('CREATION_TIME','timestamp','true','NULL'),
-    ('LAST_UPDATE_TIME','timestamp','true','NULL'),
-    ('LAST_ACCESS_TIME','timestamp','true','NULL'),
-    ('RECOVER_TIME','bigint:4','true','NULL'),
-    ('TRANSACTION_COUNTER','bigint:4','true','NULL'),
-    ('VERSION','uint','true','NULL'),
-    ('ROW_FORMAT','varchar:10','true','NULL'),
-    ('TABLE_ROWS','uint','true','NULL'),
-    ('AVG_ROW_LENGTH','uint','true','NULL'),
-    ('DATA_LENGTH','uint','true','NULL'),
-    ('MAX_DATA_LENGTH','uint','true','NULL'),
-    ('INDEX_LENGTH','uint','true','NULL'),
-    ('DATA_FREE','uint','true','NULL'),
-    ('CREATE_TIME','timestamp','true','NULL'),
-    ('UPDATE_TIME','timestamp','true','NULL'),
-    ('CHECK_TIME','timestamp','true','NULL'),
-    ('CHECKSUM','uint','true','NULL'),
-    ('STATUS','varchar:20','false',''),
-    ('EXTRA','varchar:255','true','NULL')
-  ]
-  )
+# 12196: __all_virtual_files # removed (always-empty virtual table; ID reserved)
 
 # 12197: abandoned # INFORMATION_SCHEMA.FILES, which is moved to 21157
 
@@ -4795,22 +4523,7 @@ def_local_table(
 # 12210: __all_virtual_column_usage # removed (single-tenant: iterate VT mechanism deleted)
 
 
-def_table_schema(
-  owner = 'fengshuo.fs',
-  table_name     = '__all_virtual_ctx_memory_info',
-  table_id       = '12211',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns     = [],
-  rowkey_columns = [
-  ('ctx_id', 'int'),
-  ],
-
-  normal_columns = [
-  ('ctx_name', 'varchar:OB_MAX_CHAR_LENGTH'),
-  ('hold', 'int'),
-  ('used', 'int'),
-  ('limit', 'int')
-  ],  )
+# 12211: __all_virtual_ctx_memory_info removed (allocator-specific diagnostics)
 
 # 12212: __all_virtual_clog_agency_info # abandoned in 4.0
 
@@ -5034,8 +4747,6 @@ def_table_schema(
       ('mem_assigned', 'int'),
       ('data_disk_capacity', 'int'),
       ('data_disk_in_use', 'int'),
-      ('data_disk_health_status', 'varchar:OB_MAX_DEVICE_HEALTH_STATUS_STR_LENGTH'),
-      ('data_disk_abnormal_time', 'int'),
       ('log_disk_capacity', 'int'),
       ('log_disk_assigned', 'int'),
       ('log_disk_in_use', 'int'),
@@ -5590,23 +5301,7 @@ def_table_schema(
 
 # 12362: __all_virtual_core_table # removed (single-tenant: iterate VT mechanism deleted)
 
-def_table_schema(
-  owner = 'tushicheng.tsc',
-  table_name     = '__all_virtual_malloc_sample_info',
-  table_id       = '12363',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns     = [],
-  rowkey_columns = [],
-
-  normal_columns = [
-  ('ctx_id', 'int'),
-  ('mod_name', 'varchar:OB_MAX_CHAR_LENGTH'),
-  ('back_trace', 'varchar:DEFAULT_BUF_LENGTH'),
-  ('ctx_name', 'varchar:OB_MAX_CHAR_LENGTH'),
-  ('alloc_count', 'int'),
-  ('alloc_bytes', 'int')
-  ],
-  )
+# 12363: __all_virtual_malloc_sample_info removed (allocator-specific diagnostics)
 
 # 12364: legacy ls arb replica task table (abandoned)
 # 12365: legacy ls arb replica task history table (abandoned)
@@ -6067,24 +5762,8 @@ def_table_schema(
   ('limit_value', 'bigint')
   ],  )
 
-def_table_schema(
-  owner      = 'wyh329796',
-  table_name = '__all_virtual_group_io_stat',
-  table_id = '12483',
-  table_type = 'VIRTUAL_TABLE',
-  gm_columns     = [],
-  rowkey_columns = [
-    ('group_id', 'int')
-  ],
-  normal_columns = [
-    ('group_name', 'varchar:OB_MAX_RESOURCE_PLAN_NAME_LENGTH'),
-    ('mode', 'varchar:OB_MAX_RESOURCE_PLAN_NAME_LENGTH'),
-    ('min_iops', 'int'),
-    ('max_iops', 'int'),
-    ('real_iops', 'int'),
-    ('norm_iops', 'int')
-                   ],  )
 
+# 12483: __all_virtual_group_io_stat removed with unused I/O QoS.
 # 21485: __all_virtual_storage_io_usage (abandoned)
 # 12486: __all_virtual_zone_storage (abandoned)
 
@@ -6240,7 +5919,6 @@ def_table_schema(
   rowkey_columns = [],
 
   normal_columns = [
-  ('raw_malloc_size', 'int'),
   ('index_metadata_size', 'int'),
   ('vector_mem_hold', 'int'),
   ('vector_mem_used', 'int'),
@@ -6331,18 +6009,6 @@ def_local_table(
 )
 
 def_local_table(
-  table_name = '__all_palf_meta',
-  namespace = 'palf_meta',
-  namespace_id = 9,
-  columns = [
-    ('id', 'int', 'false'),
-    ('payload', 'varbinary:65536', 'false'),
-    ('expected_next_block_id', 'int', 'false'),
-  ],
-  primary_key = ['id'],
-)
-
-def_local_table(
   table_name = '__all_telemetry',
   namespace = 'telemetry',
   namespace_id = 10,
@@ -6353,7 +6019,6 @@ def_local_table(
   ],
   primary_key = ['id'],
 )
-
 
 # Reserved position (placeholder before this line)
 # Placeholder suggestion for this section: Use actual table names for placeholders
@@ -6377,9 +6042,6 @@ def_local_table(
 #      * Real table name placeholder: # 12393: __all_virtual_virtual_long_ops_status_mysql_sys_agent
 #      * Base table name placeholder: # 15009: __all_virtual_sql_audit
 #      * Real table name placeholder: # 15009: ALL_VIRTUAL_SQL_AUDIT
-#    - Example 3: def_table_schema(**gen_sys_agent_virtual_table_def('15111', all_def_keywords['__all_routine_param']))
-#      * Base table name placeholder: # 15111: __all_routine_param
-#      * Real table name placeholder: # 15111: ALL_VIRTUAL_ROUTINE_PARAM_SYS_AGENT
 # 5. Index table placeholder requirements TABLE_NAME should be used as follows: base table (data table) name, index name (index_name), actual index table name
 #    For example: 100001 The placeholder method for the index table can be:
 #       * # 100001: __idx_3_idx_data_table_id
@@ -6416,9 +6078,6 @@ def_local_table(
 #      * Real table name placeholder: # 12393: __all_virtual_virtual_long_ops_status_mysql_sys_agent
 #      * Base table name placeholder: # 15009: __all_virtual_sql_audit
 #      * Real table name placeholder: # 15009: ALL_VIRTUAL_SQL_AUDIT
-#    - Example 3: def_table_schema(**gen_sys_agent_virtual_table_def('15111', all_def_keywords['__all_routine_param']))
-#      * Base table name placeholder: # 15111: __all_routine_param
-#      * Real table name placeholder: # 15111: ALL_VIRTUAL_ROUTINE_PARAM_SYS_AGENT
 # 5. Index table placeholder requirements TABLE_NAME should be used as follows: base table (data table) name, index name (index_name), actual index table name
 #    For example: 100001 The placeholder method for the index table can be:
 #       * # 100001: __idx_3_idx_data_table_id
@@ -7356,31 +7015,9 @@ def_table_schema(
 
 # 21015: GV$LATCH # removed
 
-# 21016: GV$OB_MEMORY # removed (single-tenant GV/V collapse; folded into V$OB_MEMORY)
+# 21016: GV$OB_MEMORY removed with allocator-specific diagnostics
 
-def_table_schema(
-  owner = 'nijia.nj',
-  table_name      = 'V$OB_MEMORY',
-  table_id        = '21017',
-  table_type      = 'SYSTEM_VIEW',
-  rowkey_columns  = [],
-  normal_columns  = [],
-  gm_columns      = [],
-  view_definition = """
-SELECT
-     ctx_name AS CTX_NAME,
-     mod_name AS MOD_NAME,
-     sum(COUNT) AS COUNT,
-     sum(hold) AS HOLD,
-     sum(USED) AS USED
-FROM
-    oceanbase.__all_virtual_memory_info
-WHERE
-        mod_type='user'
-GROUP BY ctx_name, mod_name
-ORDER BY ctx_name, mod_name
-""".replace("\n", " ")
-)
+# 21017: V$OB_MEMORY removed with allocator-specific diagnostics
 
 # 21018: GV$OB_MEMSTORE # removed (single-tenant GV/V collapse; use oceanbase.__all_virtual_memstore_info)
 
@@ -7867,10 +7504,9 @@ SELECT
     when 0 then 'MEMTABLE' when 1 then 'TX_DATA_MEMTABLE' when 2 then 'TX_CTX_MEMTABLE'
     when 3 then 'LOCK_MEMTABLE' when 10 then 'MAJOR' when 11 then 'MINOR'
     when 12 then 'MINI' when 13 then 'META'
-    when 14 then 'DDL_DUMP' when 15 then 'REMOTE_LOGICAL_MINOR' when 16 then 'DDL_MEM'
-    when 17 then 'DDL_MEM_MINI_SSTABLE' when 18 then 'MDS_MINI' when 19 then 'MDS_MINOR'
-    when 20 then 'MICRO_MINI_SSTABLE' when 21 then 'INC_MAJOR'
-    when 22 then 'INC_MAJOR_DDL_DUMP' when 23 then 'INC_MAJOR_DDL_MEM'
+    when 14 then 'DDL_DUMP' when 15 then 'DDL_MEM' when 16 then 'DDL_MEM_MINI_SSTABLE'
+    when 17 then 'MDS_MINI' when 18 then 'MDS_MINOR' when 19 then 'MICRO_MINI_SSTABLE'
+    when 20 then 'INC_MAJOR' when 21 then 'INC_MAJOR_DDL_DUMP' when 22 then 'INC_MAJOR_DDL_MEM'
     else 'INVALID'
  end) as TABLE_TYPE,
  M.TABLET_ID,
@@ -8077,56 +7713,7 @@ def_table_schema(
   )
 #
 
-def_table_schema(
-  owner = 'xiaochu.yh',
-  database_id    = 'OB_INFORMATION_SCHEMA_ID',
-  table_name     = 'FILES',
-  table_id       = '21157',
-  table_type = 'SYSTEM_VIEW',
-  gm_columns = [],
-  rowkey_columns = [],
-  view_definition = """SELECT FILE_ID,
-                              FILE_NAME,
-                              FILE_TYPE,
-                              TABLESPACE_NAME,
-                              TABLE_CATALOG,
-                              TABLE_SCHEMA,
-                              TABLE_NAME,
-                              LOGFILE_GROUP_NAME,
-                              LOGFILE_GROUP_NUMBER,
-                              ENGINE,
-                              FULLTEXT_KEYS,
-                              DELETED_ROWS,
-                              UPDATE_COUNT,
-                              FREE_EXTENTS,
-                              TOTAL_EXTENTS,
-                              EXTENT_SIZE,
-                              INITIAL_SIZE,
-                              MAXIMUM_SIZE,
-                              AUTOEXTEND_SIZE,
-                              CREATION_TIME,
-                              LAST_UPDATE_TIME,
-                              LAST_ACCESS_TIME,
-                              RECOVER_TIME,
-                              TRANSACTION_COUNTER,
-                              VERSION,
-                              ROW_FORMAT,
-                              TABLE_ROWS,
-                              AVG_ROW_LENGTH,
-                              DATA_LENGTH,
-                              MAX_DATA_LENGTH,
-                              INDEX_LENGTH,
-                              DATA_FREE,
-                              CREATE_TIME,
-                              UPDATE_TIME,
-                              CHECK_TIME,
-                              CHECKSUM,
-                              STATUS,
-                              EXTRA
-                   FROM oceanbase.__all_virtual_files""".replace("\n", " "),
-  normal_columns = [
-  ]
-  )
+# 21157: INFORMATION_SCHEMA.FILES # removed (ID reserved)
 
 # 21158: DBA_OB_TENANTS (abandoned)
 # 21159: DBA_OB_UNITS (abandoned)
@@ -9365,13 +8952,8 @@ def_table_schema(
                         LOG_DISK_IN_USE,
                         DATA_DISK_CAPACITY,
                         DATA_DISK_IN_USE,
-                        DATA_DISK_HEALTH_STATUS,
                         MEMORY_LIMIT,
                         DATA_DISK_ALLOCATED,
-                        (CASE
-                            WHEN data_disk_abnormal_time > 0 THEN usec_to_time(data_disk_abnormal_time)
-                            ELSE NULL
-                         END) AS DATA_DISK_ABNORMAL_TIME,
                         (CASE
                             WHEN rpc_cert_expire_time > 0 THEN usec_to_time(rpc_cert_expire_time)
                             ELSE NULL
@@ -9608,13 +9190,13 @@ def_table_schema(
 
 # 21238: V$OB_DTL_INTERM_RESULT_MONITOR # removed (single-tenant GV/V collapse; use oceanbase.__all_virtual_dtl_interm_result_monitor)
 
-# 21239: GV$OB_IO_CALIBRATION_STATUS # removed (single-tenant GV/V collapse; use oceanbase.__all_virtual_io_calibration_status)
+# 21239: GV$OB_IO_CALIBRATION_STATUS # removed; ID reserved
 
-# 21240: V$OB_IO_CALIBRATION_STATUS # removed (single-tenant GV/V collapse; use oceanbase.__all_virtual_io_calibration_status)
+# 21240: V$OB_IO_CALIBRATION_STATUS # removed; ID reserved
 
-# 21241: GV$OB_IO_BENCHMARK # removed (single-tenant GV/V collapse; use oceanbase.__all_virtual_io_benchmark)
+# 21241: GV$OB_IO_BENCHMARK # removed; ID reserved
 
-# 21242: V$OB_IO_BENCHMARK # removed (single-tenant GV/V collapse; use oceanbase.__all_virtual_io_benchmark)
+# 21242: V$OB_IO_BENCHMARK # removed; ID reserved
 
 # 21243: GV$OB_IO_QUOTA
 # 21244: V$OB_IO_QUOTA
@@ -12709,30 +12291,9 @@ def_table_schema(
 """.replace("\n", " ")
 )
 
-def_table_schema(
-  owner           = 'wyh329796',
-  table_name      = 'V$OB_GROUP_IO_STAT',
-  table_id        = '21558',
-  table_type      = 'SYSTEM_VIEW',
-  rowkey_columns  = [],
-  normal_columns  = [],
-  gm_columns      = [],
-  view_definition = """
-                      SELECT
-                        A.GROUP_ID AS GROUP_ID,
-                        A.GROUP_NAME AS GROUP_NAME,
-                        A.MODE AS MODE,
-                        A.MIN_IOPS AS MIN_IOPS,
-                        A.MAX_IOPS AS MAX_IOPS,
-                        A.NORM_IOPS AS NORM_IOPS,
-                        A.REAL_IOPS AS REAL_IOPS
-                      FROM
-                        OCEANBASE.__ALL_VIRTUAL_GROUP_IO_STAT AS A
-                    """.replace("\n", " ")
-)
 
-# 21559: GV$OB_GROUP_IO_STAT # removed (single-tenant GV/V collapse; folded into V$OB_GROUP_IO_STAT)
-
+# 21558: V$OB_GROUP_IO_STAT removed with unused I/O QoS.
+# 21559: GV$OB_GROUP_IO_STAT removed.
 # 21560: DBA_OB_STORAGE_IO_USAGE (abandoned)
 # 21561: CDB_OB_STORAGE_IO_USAGE (abandoned)
 
@@ -13731,8 +13292,8 @@ def_table_schema(
   gm_columns      = [],
   view_definition = """
 SELECT
-    (VECTOR_MEM_HOLD + RAW_MALLOC_SIZE + INDEX_METADATA_SIZE) as VECTOR_MEM_HOLD,
-    (VECTOR_MEM_USED + RAW_MALLOC_SIZE + INDEX_METADATA_SIZE) as VECTOR_MEM_USED,
+    (VECTOR_MEM_HOLD + INDEX_METADATA_SIZE) as VECTOR_MEM_HOLD,
+    (VECTOR_MEM_USED + INDEX_METADATA_SIZE) as VECTOR_MEM_USED,
     VECTOR_MEM_LIMIT
 FROM
     oceanbase.__all_virtual_vector_mem_info
@@ -13832,6 +13393,211 @@ def_table_schema(
   """.replace("\n", " ")
 )
 
+# Each view reads the graph definition and its referenced catalog rows in the
+# same SQL snapshot. Graph visibility follows SHOW CREATE PROPERTY GRAPH.
+property_graph_catalog = """
+WITH graph_catalog AS (
+  SELECT g.graph_id, d.database_name COLLATE utf8mb4_general_ci AS graph_schema,
+         g.name COLLATE utf8mb4_general_ci AS graph_name,
+         CAST(g.definition AS CHAR CHARACTER SET utf8mb4) AS definition
+  FROM oceanbase.__all_property_graph g
+  JOIN oceanbase.__all_database d ON d.database_id = g.database_id
+  WHERE sys_privilege_check('use_database', d.database_name) = 0
+)
+"""
+
+property_graph_elements = """,
+graph_elements AS (
+  SELECT g.graph_id, g.graph_schema, g.graph_name,
+         e.element_id, e.table_id, e.element_kind, e.label_name
+  FROM graph_catalog g
+  CROSS JOIN JSON_TABLE(g.definition, '$.elements[*]' COLUMNS (
+    element_id BIGINT UNSIGNED PATH '$.id',
+    table_id BIGINT UNSIGNED PATH '$.table_id',
+    element_kind VARCHAR(6) PATH '$.kind',
+    label_name VARCHAR(256) CHARACTER SET utf8mb4 PATH '$.label'
+  )) e
+)
+"""
+
+property_graph_keys = """,
+graph_keys AS (
+  SELECT g.graph_id, g.graph_schema, g.graph_name,
+         k.element_id, k.table_id, k.key_pos, k.column_id
+  FROM graph_catalog g
+  CROSS JOIN JSON_TABLE(g.definition, '$.elements[*]' COLUMNS (
+    element_id BIGINT UNSIGNED PATH '$.id',
+    table_id BIGINT UNSIGNED PATH '$.table_id',
+    NESTED PATH '$.key_columns[*]' COLUMNS (
+      key_pos FOR ORDINALITY,
+      column_id BIGINT UNSIGNED PATH '$'
+    )
+  )) k
+)
+"""
+
+property_graph_properties = """,
+graph_properties AS (
+  SELECT g.graph_id, p.element_id, p.column_id, p.property_name, p.property_pos
+  FROM graph_catalog g
+  CROSS JOIN JSON_TABLE(g.definition, '$.properties[*]' COLUMNS (
+    element_id BIGINT UNSIGNED PATH '$.element_id',
+    column_id BIGINT UNSIGNED PATH '$.column_id',
+    property_name VARCHAR(128) CHARACTER SET utf8mb4 PATH '$.name',
+    property_pos FOR ORDINALITY
+  )) p
+)
+"""
+
+property_graph_property_columns = """
+FROM graph_properties p
+JOIN graph_elements e ON e.graph_id = p.graph_id AND e.element_id = p.element_id
+JOIN oceanbase.__all_column c ON c.table_id = e.table_id AND c.column_id = p.column_id
+"""
+
+# Use the catalog-backed COLUMNS printers. The STRING_LOB_COLUMN_FLAG bit
+# distinguishes STRING from its underlying text type.
+property_graph_column_types = """
+       CASE WHEN (c.column_flags & (1 << 29)) <> 0 THEN 'string'
+            ELSE inner_info_cols_data_type_printer(c.data_type, c.collation_type,
+                                                  c.extended_type_info, c.srs_id)
+       END AS DATA_TYPE,
+       inner_info_cols_column_type_printer(
+         c.data_type, c.sub_data_type, c.srs_id, c.collation_type, c.data_scale,
+         c.data_length, c.data_precision, c.zero_fill, c.extended_type_info,
+         c.column_flags & (1 << 29)) AS COLUMN_TYPE
+""".strip()
+
+def def_property_graph_view(table_name, table_id, query, ctes=''):
+  def_table_schema(
+    owner = 'graph',
+    database_id = 'OB_INFORMATION_SCHEMA_ID',
+    table_name = table_name,
+    table_id = table_id,
+    table_type = 'SYSTEM_VIEW',
+    gm_columns = [],
+    rowkey_columns = [],
+    normal_columns = [],
+    view_definition = (property_graph_catalog + ctes + query).strip()
+  )
+
+def_property_graph_view('PROPERTY_GRAPHS', '21669', """
+SELECT graph_schema AS GRAPH_SCHEMA, graph_name AS GRAPH_NAME
+FROM graph_catalog
+""")
+
+def_property_graph_view('PROPERTY_GRAPH_ELEMENTS', '21670', """
+SELECT e.graph_schema AS GRAPH_SCHEMA, e.graph_name AS GRAPH_NAME,
+       t.table_name COLLATE utf8mb4_general_ci AS ELEMENT_NAME,
+       UPPER(e.element_kind) AS ELEMENT_KIND, e.graph_schema AS OBJECT_SCHEMA,
+       t.table_name COLLATE utf8mb4_general_ci AS OBJECT_NAME, 'BASE TABLE' AS OBJECT_TYPE
+FROM graph_elements e
+JOIN oceanbase.__all_table t ON t.table_id = e.table_id
+""", ctes=property_graph_elements)
+
+def_property_graph_view('PROPERTY_GRAPH_KEYS', '21671', """
+SELECT k.graph_schema AS GRAPH_SCHEMA, k.graph_name AS GRAPH_NAME,
+       t.table_name COLLATE utf8mb4_general_ci AS ELEMENT_NAME,
+       CAST(k.key_pos AS UNSIGNED) AS ORDINAL_POSITION,
+       c.column_name COLLATE utf8mb4_general_ci AS COLUMN_NAME
+FROM graph_keys k
+JOIN oceanbase.__all_table t ON t.table_id = k.table_id
+JOIN oceanbase.__all_column c ON c.table_id = k.table_id AND c.column_id = k.column_id
+""", ctes=property_graph_keys)
+
+def_property_graph_view('PROPERTY_GRAPH_EDGE_RELATIONSHIPS', '21672', """
+SELECT e.graph_schema AS GRAPH_SCHEMA, e.graph_name AS GRAPH_NAME,
+       et.table_name COLLATE utf8mb4_general_ci AS EDGE_ELEMENT_NAME,
+       e.endpoint_type AS ENDPOINT_TYPE,
+       vt.table_name COLLATE utf8mb4_general_ci AS VERTEX_ELEMENT_NAME,
+       CAST(e.key_pos AS UNSIGNED) AS ORDINAL_POSITION,
+       ec.column_name COLLATE utf8mb4_general_ci AS EDGE_COLUMN_NAME,
+       vc.column_name COLLATE utf8mb4_general_ci AS VERTEX_COLUMN_NAME
+FROM graph_edge_endpoints e
+JOIN graph_keys v ON v.graph_id = e.graph_id AND v.element_id = e.vertex_id AND v.key_pos = e.key_pos
+JOIN oceanbase.__all_table et ON et.table_id = e.edge_table_id
+JOIN oceanbase.__all_table vt ON vt.table_id = v.table_id
+JOIN oceanbase.__all_column ec ON ec.table_id = e.edge_table_id AND ec.column_id = e.column_id
+JOIN oceanbase.__all_column vc ON vc.table_id = v.table_id AND vc.column_id = v.column_id
+""", ctes=property_graph_keys + """,
+graph_edge_endpoints AS (
+  SELECT g.graph_id, g.graph_schema, g.graph_name, e.edge_table_id,
+         IF(e.source_pos IS NOT NULL, 'SOURCE', 'DESTINATION') AS endpoint_type,
+         IF(e.source_pos IS NOT NULL, e.source_id, e.destination_id) AS vertex_id,
+         COALESCE(e.source_pos, e.destination_pos) AS key_pos,
+         COALESCE(e.source_column_id, e.destination_column_id) AS column_id
+  FROM graph_catalog g
+  CROSS JOIN JSON_TABLE(g.definition, '$.elements[*]' COLUMNS (
+    edge_table_id BIGINT UNSIGNED PATH '$.table_id',
+    source_id BIGINT UNSIGNED PATH '$.source_id',
+    destination_id BIGINT UNSIGNED PATH '$.destination_id',
+    NESTED PATH '$.source_columns[*]' COLUMNS (
+      source_pos FOR ORDINALITY,
+      source_column_id BIGINT UNSIGNED PATH '$'
+    ),
+    NESTED PATH '$.destination_columns[*]' COLUMNS (
+      destination_pos FOR ORDINALITY,
+      destination_column_id BIGINT UNSIGNED PATH '$'
+    )
+  )) e
+  WHERE e.source_pos IS NOT NULL OR e.destination_pos IS NOT NULL
+)
+""")
+
+def_property_graph_view('PROPERTY_GRAPH_LABELS', '21673', """
+SELECT graph_schema AS GRAPH_SCHEMA, graph_name AS GRAPH_NAME,
+       label_name COLLATE utf8mb4_general_ci AS LABEL_NAME
+FROM graph_elements
+""", ctes=property_graph_elements)
+
+def_property_graph_view('PROPERTY_GRAPH_ELEMENT_LABELS', '21674', """
+SELECT e.graph_schema AS GRAPH_SCHEMA, e.graph_name AS GRAPH_NAME,
+       t.table_name COLLATE utf8mb4_general_ci AS ELEMENT_NAME,
+       e.label_name COLLATE utf8mb4_general_ci AS LABEL_NAME
+FROM graph_elements e
+JOIN oceanbase.__all_table t ON t.table_id = e.table_id
+""", ctes=property_graph_elements)
+
+# The length and precision projections use the same ObObjType IDs as COLUMNS.
+def_property_graph_view('PROPERTY_GRAPH_LABEL_PROPERTIES', '21675', f"""
+SELECT e.graph_schema AS GRAPH_SCHEMA, e.graph_name AS GRAPH_NAME,
+       e.label_name COLLATE utf8mb4_general_ci AS LABEL_NAME,
+       p.property_name COLLATE utf8mb4_general_ci AS PROPERTY_NAME,
+       CAST(ROW_NUMBER() OVER (
+         PARTITION BY p.graph_id, p.element_id ORDER BY p.property_pos
+       ) AS UNSIGNED) AS ORDINAL_POSITION,
+       {property_graph_column_types},
+       CAST(CASE WHEN c.data_type IN (22, 23, 27, 28, 29, 30, 36, 37)
+                 THEN c.data_length END AS UNSIGNED) AS CHARACTER_MAXIMUM_LENGTH,
+       CAST(inner_info_cols_char_len_printer(c.data_type, c.collation_type, c.data_length)
+            AS UNSIGNED) AS CHARACTER_OCTET_LENGTH,
+       CAST(CASE WHEN c.data_scale < 0 AND c.data_type IN (11, 13) THEN 12
+                 WHEN c.data_scale < 0 AND c.data_type IN (12, 14) THEN 22
+                 WHEN (c.data_type BETWEEN 1 AND 16 OR c.data_type IN (31, 39))
+                      AND c.data_precision >= 0 THEN c.data_precision
+            END AS UNSIGNED) AS NUMERIC_PRECISION,
+       CAST(CASE WHEN (c.data_type BETWEEN 1 AND 16 OR c.data_type IN (31, 39))
+                      AND c.data_scale >= 0 THEN c.data_scale
+            END AS UNSIGNED) AS NUMERIC_SCALE,
+       CAST(CASE WHEN c.data_type IN (17, 18, 20, 42) THEN c.data_scale
+            END AS UNSIGNED) AS DATETIME_PRECISION,
+       inner_info_cols_char_name_printer(c.data_type, c.collation_type) AS CHARACTER_SET_NAME,
+       inner_info_cols_coll_name_printer(c.data_type, c.collation_type) AS COLLATION_NAME
+{property_graph_property_columns}
+""", ctes=property_graph_elements + property_graph_properties)
+
+def_property_graph_view('PROPERTY_GRAPH_PROPERTY_DEFINITIONS', '21676', f"""
+SELECT e.graph_schema AS GRAPH_SCHEMA, e.graph_name AS GRAPH_NAME,
+       t.table_name COLLATE utf8mb4_general_ci AS ELEMENT_NAME,
+       p.property_name COLLATE utf8mb4_general_ci AS PROPERTY_NAME,
+       c.column_name COLLATE utf8mb4_general_ci AS COLUMN_NAME,
+       CONCAT('`', REPLACE(c.column_name, '`', '``'), '`') AS VALUE_EXPRESSION,
+       {property_graph_column_types},
+       IF(c.nullable = 1, 'YES', 'NO') AS IS_NULLABLE
+{property_graph_property_columns}
+JOIN oceanbase.__all_table t ON t.table_id = e.table_id
+""", ctes=property_graph_elements + property_graph_properties)
+
 # Reserved position (placeholder before this line)
 # Placeholder suggestion for this section: Use the actual view name for placeholder
 ################################################################################
@@ -13854,9 +13620,6 @@ def_table_schema(
 #      * Real table name placeholder: # 12393: __all_virtual_virtual_long_ops_status_mysql_sys_agent
 #      * Base table name placeholder: # 15009: __all_virtual_sql_audit
 #      * Real table name placeholder: # 15009: ALL_VIRTUAL_SQL_AUDIT
-#    - Example 3: def_table_schema(**gen_sys_agent_virtual_table_def('15111', all_def_keywords['__all_routine_param']))
-#      * Base table name placeholder: # 15111: __all_routine_param
-#      * Real table name placeholder: # 15111: ALL_VIRTUAL_ROUTINE_PARAM_SYS_AGENT
 # 5. Index table placeholder requirements TABLE_NAME should be used as follows: base table (data table) name, index name (index_name), actual index table name
 #    For example: 100001 The placeholder method for the index table can be:
 #       * # 100001: __idx_3_idx_data_table_id
@@ -13894,9 +13657,6 @@ def_table_schema(
 #      * Real table name placeholder: # 12393: __all_virtual_virtual_long_ops_status_mysql_sys_agent
 #      * Base table name placeholder: # 15009: __all_virtual_sql_audit
 #      * Real table name placeholder: # 15009: ALL_VIRTUAL_SQL_AUDIT
-#    - Example 3: def_table_schema(**gen_sys_agent_virtual_table_def('15111', all_def_keywords['__all_routine_param']))
-#      * Base table name placeholder: # 15111: __all_routine_param
-#      * Real table name placeholder: # 15111: ALL_VIRTUAL_ROUTINE_PARAM_SYS_AGENT
 # 5. Index table placeholder requirements TABLE_NAME should be used as follows: base table (data table) name, index name (index_name), actual index table name
 #    For example: 100001 The placeholder method for the index table can be:
 #       * # 100001: __idx_3_idx_data_table_id
@@ -14266,16 +14026,6 @@ def_sys_index_table(
 
 
 def_sys_index_table(
-  index_name = 'idx_job_powner',
-  index_table_id = 102028,
-  index_columns = ['powner'],
-  index_using_type = 'USING_BTREE',
-  index_type = 'INDEX_TYPE_NORMAL_LOCAL',
-  keywords = all_def_keywords['__all_job'])
-
-
-
-def_sys_index_table(
   index_name = 'idx_recyclebin_ori_name',
   index_table_id = 102031,
   index_columns = ['original_name'],
@@ -14407,9 +14157,6 @@ def_sys_index_table(
 #      * Real table name placeholder: # 12393: __all_virtual_virtual_long_ops_status_mysql_sys_agent
 #      * Base table name placeholder: # 15009: __all_virtual_sql_audit
 #      * Real table name placeholder: # 15009: ALL_VIRTUAL_SQL_AUDIT
-#    - Example 3: def_table_schema(**gen_sys_agent_virtual_table_def('15111', all_def_keywords['__all_routine_param']))
-#      * Base table name placeholder: # 15111: __all_routine_param
-#      * Real table name placeholder: # 15111: ALL_VIRTUAL_ROUTINE_PARAM_SYS_AGENT
 # 5. Index table placeholder requirements TABLE_NAME should be used as follows: base table (data table) name, index name (index_name), actual index table name
 #    For example: 100001 The placeholder method for the index table can be:
 #       * # 100001: __idx_3_idx_data_table_id

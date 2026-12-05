@@ -16,7 +16,7 @@
 
 #define USING_LOG_PREFIX RS
 
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_load_inner_table_schema_executor.h"
 
 #include "share/inner_table/ob_load_inner_table_schema.h"
@@ -126,7 +126,6 @@ int ObLoadInnerTableSchemaExecutor::init_args_(ObIArray<share::schema::ObTableSc
 {
   int ret = OB_SUCCESS;
   int tmp_ret = OB_SUCCESS;
-  int64_t rpc_count = 0;
   hash::ObHashSet<uint64_t> all_table_ids;
   ObArray<int64_t> insert_idx;
 

@@ -18,7 +18,7 @@
 
 
 #include "share/rc/ob_server_runtime.h"
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_schema_getter_guard.h"
 #include "ob_ai_model_schema_getter_guard.ipp"
 
@@ -191,8 +191,7 @@ int ObSchemaGetterGuard::get_schema_version(int64_t &schema_version) const
 // For SQL only
 int ObSchemaGetterGuard::get_can_read_index_array(
     const uint64_t table_id,
-    uint64_t *index_tid_array,
-    int64_t &size,
+    ObIArray<uint64_t> &index_ids,
     bool with_global_index /* =true */,
     bool with_domain_index /*=true*/,
     bool with_spatial_index /*=true*/,
@@ -200,13 +199,13 @@ int ObSchemaGetterGuard::get_can_read_index_array(
 {
   int ret = OB_SUCCESS;
   const ObTableSchema *table_schema = NULL;
+  index_ids.reuse();
   if (OB_FAIL(get_table_schema( table_id, table_schema))
              || OB_ISNULL(table_schema)) {
     //TODO: ignore error even when table doesn't exist ?
   } else {
     ObSEArray<ObAuxTableMetaInfo, 16> simple_index_infos;
     const ObTableSchema *index_schema = NULL;
-    int64_t can_read_count = 0;
     bool is_geo_default_srid = false;
     if (OB_FAIL(table_schema->get_simple_index_infos(simple_index_infos))) {
     }
@@ -236,13 +235,12 @@ int ObSchemaGetterGuard::get_can_read_index_array(
         } else if (!with_vector_index && index_schema->is_vec_index()) {
           // skip vector index
         } else if (index_schema->can_read_index() && index_schema->is_index_visible()) {
-          index_tid_array[can_read_count++] = simple_index_infos.at(i).table_id_;
+          ret = index_ids.push_back(index_id);
         } else {
           // Do nothing.
         }
       }
     }
-    size = can_read_count;
   }
 
   return ret;
@@ -1138,11 +1136,21 @@ int ObSchemaGetterGuard::get_column_schema(
 // for readonly
 int ObSchemaGetterGuard::verify_read_only(const ObStmtNeedPrivs &stmt_need_privs)
 {
+  return verify_read_only_impl(stmt_need_privs.need_privs_);
+}
+
+int ObSchemaGetterGuard::verify_read_only(const ObCachedStmtNeedPrivs &stmt_need_privs)
+{
+  return verify_read_only_impl(stmt_need_privs.need_privs_);
+}
+
+template <typename T>
+int ObSchemaGetterGuard::verify_read_only_impl(const ObIArray<T> &need_privs)
+{
   int ret = OB_SUCCESS;
-  const ObStmtNeedPrivs::NeedPrivs &need_privs = stmt_need_privs.need_privs_;
   {
     for (int i = 0; OB_SUCC(ret) && i < need_privs.count(); ++i) {
-      const ObNeedPriv &need_priv = need_privs.at(i);
+      const ObNeedPrivView &need_priv = need_privs.at(i);
       switch (need_priv.priv_level_) {
         case OB_PRIV_USER_LEVEL: {
           //we do not check user priv level only check table and db
@@ -1179,7 +1187,7 @@ int ObSchemaGetterGuard::verify_read_only(const ObStmtNeedPrivs &stmt_need_privs
   return ret;
 }
 
-int ObSchemaGetterGuard::verify_db_read_only(const ObNeedPriv &need_priv)
+int ObSchemaGetterGuard::verify_db_read_only(const ObNeedPrivView &need_priv)
 {
   int ret = OB_SUCCESS;
   const ObString &db_name = need_priv.db_;
@@ -1197,7 +1205,7 @@ int ObSchemaGetterGuard::verify_db_read_only(const ObNeedPriv &need_priv)
   return ret;
 }
 
-int ObSchemaGetterGuard::verify_table_read_only(const ObNeedPriv &need_priv)
+int ObSchemaGetterGuard::verify_table_read_only(const ObNeedPrivView &need_priv)
 {
   int ret = OB_SUCCESS;
   const ObString &db_name = need_priv.db_;
@@ -2094,6 +2102,58 @@ inline bool ObSchemaGetterGuard::check_inner_stat() const
 
 // OB_INVALID_VERSION means schema doesn't exist.
 // bugfix: 
+int ObSchemaGetterGuard::get_graph_schema(uint64_t graph_id, const GraphSchema *&schema)
+{
+  int ret = OB_SUCCESS;
+  const ObSchemaMgr *mgr = nullptr;
+  schema = nullptr;
+  if (!check_inner_stat()) {
+    ret = OB_INNER_STAT_ERROR;
+  } else if (graph_id == OB_INVALID_ID) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(check_lazy_guard(mgr))) {
+  } else {
+    schema = mgr->get_graph_schema(graph_id);
+  }
+  return ret;
+}
+
+int ObSchemaGetterGuard::get_graph_schema(uint64_t database_id, const ObString &name,
+                                         const GraphSchema *&schema)
+{
+  int ret = OB_SUCCESS;
+  const ObSchemaMgr *mgr = nullptr;
+  ObNameCaseMode mode = OB_NAME_CASE_INVALID;
+  schema = nullptr;
+  if (!check_inner_stat()) {
+    ret = OB_INNER_STAT_ERROR;
+  } else if (database_id == OB_INVALID_ID || name.empty()) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(check_lazy_guard(mgr))) {
+  } else if (OB_FAIL(mgr->get_runtime_name_case_mode(mode))) {
+  } else {
+    schema = mgr->get_graph_schema(database_id, name, mode);
+  }
+  return ret;
+}
+
+int ObSchemaGetterGuard::get_graph_schemas(ObIArray<const GraphSchema *> &schemas)
+{
+  int ret = OB_SUCCESS;
+  const ObSchemaMgr *mgr = nullptr;
+  schemas.reset();
+  if (!check_inner_stat()) {
+    ret = OB_INNER_STAT_ERROR;
+  } else if (OB_FAIL(check_lazy_guard(mgr))) {
+  } else {
+    const ObIArray<GraphSchema *> &graphs = mgr->get_graph_schemas();
+    for (int64_t i = 0; OB_SUCC(ret) && i < graphs.count(); ++i) {
+      ret = schemas.push_back(graphs.at(i));
+    }
+  }
+  return ret;
+}
+
 int ObSchemaGetterGuard::get_schema_version(
     const ObSchemaType schema_type,
     const uint64_t schema_id,
@@ -2150,6 +2210,11 @@ int ObSchemaGetterGuard::get_schema_version(
       }
     case DATABASE_SCHEMA : {
         GET_SCHEMA_VERSION_NT(database, ObSimpleDatabaseSchema);
+        break;
+      }
+    case PROPERTY_GRAPH_SCHEMA : {
+        GET_SCHEMA_VERSION_NT(graph, GraphSchema);
+        GET_DATABASE_ID();
         break;
       }
     case TABLE_SCHEMA : {
@@ -2643,14 +2708,6 @@ int ObSchemaGetterGuard::get_table_schemas_in_runtime(common::ObIArray<const ObT
 {
   int ret = OB_SUCCESS;
   bool only_view_schema = false;
-  ret = get_table_schemas_in_runtime_(only_view_schema, table_schemas);
-  return ret;
-}
-
-int ObSchemaGetterGuard::get_view_schemas_in_runtime(ObIArray<const ObTableSchema *> &table_schemas)
-{
-  int ret = OB_SUCCESS;
-  bool only_view_schema = true;
   ret = get_table_schemas_in_runtime_(only_view_schema, table_schemas);
   return ret;
 }

@@ -17,7 +17,7 @@
 #define USING_LOG_PREFIX RS_COMPACTION
 
 #include "share/rc/ob_server_runtime.h"
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "lib/stat/ob_diagnostic_info_guard.h"
 #include "rootserver/freeze/ob_major_merge_scheduler.h"
 #include "share/ob_server_struct.h"
@@ -47,11 +47,7 @@ int ObMajorMergeIdling::init()
 
 int64_t ObMajorMergeIdling::get_idle_interval_us()
 {
-  int64_t interval_us = DEFAULT_SCHEDULE_IDLE_US;
-  if (OB_LIKELY(true)) {
-    interval_us = config::merger_check_interval();
-  }
-  return interval_us;
+  return config::merger_check_interval();
 }
 
 ///////////////////////////////////////////////////////////////////////////////

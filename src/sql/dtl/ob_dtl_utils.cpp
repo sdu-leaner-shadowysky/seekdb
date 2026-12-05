@@ -16,7 +16,7 @@
 
 #define USING_LOG_PREFIX SQL_DTL
 
-#include "config_bridge.h"
+#include "rust/config.h"
 #include <algorithm>
 #include "ob_dtl_utils.h"
 #include "ob_dtl_flow_control.h"
@@ -117,8 +117,6 @@ int ObTransmitEofAsynSender::action(ObDtlChannel* ch)
 {
   int ret = OB_SUCCESS;
   ObPxNewRow px_eof_row;
-  px_eof_row.set_eof_row();
-  px_eof_row.set_data_type(type_);
   if (OB_FAIL(ch->send(px_eof_row, timeout_ts_, eval_ctx_, true))) {
   } else if (OB_FAIL(ch->flush(true, false))) {
   }

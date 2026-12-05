@@ -16,7 +16,8 @@
 
 #define USING_LOG_PREFIX STORAGE
 
-#include "config_bridge.h"
+#include "storage/blocksstable/ob_storage_object_rw_info.h"
+#include "rust/config.h"
 #include "ob_clustered_index_block_writer.h"
 #include "storage/blocksstable/index_block/ob_index_block_builder.h"
 
@@ -234,7 +235,6 @@ int ObClusteredIndexBlockWriter::rewrite_and_append_clustered_index_micro_block(
     const ObDataMacroBlockMeta &macro_meta)
 {
   int ret = OB_SUCCESS;
-  char * micro_buf = nullptr;
   ObStorageObjectReadInfo read_info;
   ObStorageObjectHandle object_handle;
   int64_t micro_size = 0;
@@ -244,35 +244,24 @@ int ObClusteredIndexBlockWriter::rewrite_and_append_clustered_index_micro_block(
   } else if (OB_UNLIKELY(!macro_meta.is_valid())) {
     ret = OB_INVALID_ARGUMENT;
   } else if (FALSE_IT(micro_size = macro_meta.get_meta_val().block_size_)) {
-  } else if (OB_ISNULL(micro_buf = static_cast<char *>(
-                           macro_block_io_allocator_.alloc(micro_size)))) {
-    ret = OB_ALLOCATE_MEMORY_FAILED;
   } else {
     read_info.macro_block_id_ = macro_meta.get_macro_id();
     read_info.offset_ = macro_meta.get_meta_val().block_offset_;
     read_info.size_ = micro_size;
     read_info.io_desc_.set_mode(ObIOMode::READ);
-    read_info.io_desc_.set_wait_event(ObWaitEventIds::DB_FILE_DATA_READ);
     read_info.io_desc_.set_sys_module_id(ObIOModule::SSTABLE_INDEX_BUILDER_IO);
     read_info.io_timeout_ms_ = config::_data_storage_io_timeout() / 1000L;
     
-    read_info.buf_ = micro_buf;
-    if (OB_FAIL(ObObjectManager::read_object(read_info, object_handle))) {
+    if (OB_FAIL(object_handle.read(data_store_desc_->block_file(), read_info))) {
     }
   }
   // Make clustered index micro block.
   if (OB_FAIL(ret)) {
   } else if (OB_FAIL(decompress_and_make_clustered_index_micro_block(
-                 micro_buf, micro_size, macro_meta.get_macro_id(), macro_meta))) {
+                 object_handle.get_buffer(), micro_size, macro_meta.get_macro_id(), macro_meta))) {
   } else {
   }
   object_handle.reset();
-  // Recycle buffer.
-  if (OB_NOT_NULL(micro_buf)) {
-    macro_block_io_allocator_.free(micro_buf);
-    micro_buf = nullptr;
-    macro_block_io_allocator_.reuse();
-  }
   return ret;
 }
 
@@ -382,12 +371,11 @@ int ObClusteredIndexBlockWriter::make_clustered_index_micro_block_with_rewrite(
   compaction::ObLocalArena temp_allocator("MakeClusterMic");
   ObMicroBlockReaderHelper micro_reader_helper;
   ObIMicroBlockReader *micro_block_reader = nullptr;
-  const ObMicroBlockHeader *micro_block_header =
-      reinterpret_cast<const ObMicroBlockHeader *>(micro_block_data.get_buf());
-  const int64_t rowkey_column_count = micro_block_header->rowkey_column_count_;
-  if (OB_FAIL(micro_reader_helper.init(temp_allocator))) {
+  ObMicroBlockHeader micro_block_header;
+  if (OB_FAIL(micro_block_data.get_micro_header(micro_block_header))) {
+  } else if (OB_FAIL(micro_reader_helper.init(temp_allocator))) {
   } else if (OB_FAIL(micro_reader_helper.get_reader(
-                 micro_block_data.get_store_type(), micro_block_reader))) {
+                 static_cast<ObRowStoreType>(micro_block_header.row_store_type_), micro_block_reader))) {
   } else if (OB_FAIL(micro_block_reader->init(micro_block_data, nullptr))) {
   }
   // Defensive check, no row should be in micro writer.
@@ -396,6 +384,7 @@ int ObClusteredIndexBlockWriter::make_clustered_index_micro_block_with_rewrite(
     ret = OB_ERR_UNEXPECTED;
   }
   // Iterate index row and transfer it to clustered index row.
+  const int64_t rowkey_column_count = micro_block_header.rowkey_column_count_;
   int64_t row_count = 0;
   ObDatumRow row;
   if (OB_FAIL(ret)) {
@@ -462,9 +451,7 @@ int ObClusteredIndexBlockWriter::make_clustered_index_micro_block_with_reuse(
 {
   int ret = OB_SUCCESS;
   compaction::ObLocalArena temp_allocator("MakeClusterMic");
-  const ObMicroBlockHeader *micro_block_header =
-      reinterpret_cast<const ObMicroBlockHeader *>(micro_block_data.get_buf());
-  int64_t rowkey_column_count = micro_block_header->rowkey_column_count_;
+  ObMicroBlockHeader micro_block_header;
   const ObStorageDatumUtils *datum_utils;
   ObIndexBlockRowScanner index_block_row_scanner;
   // Init and open index block row scanner for reused clustered micro block
@@ -473,7 +460,8 @@ int ObClusteredIndexBlockWriter::make_clustered_index_micro_block_with_reuse(
   mock_query_flag.multi_version_minor_merge_ = compaction::is_mini_merge(clustered_index_store_desc_.get_merge_type());
   datum_utils = &(clustered_index_store_desc_.get_datum_utils());
 
-  if (FAILEDx(index_block_row_scanner.init(*datum_utils,
+  if (OB_FAIL(micro_block_data.get_micro_header(micro_block_header))) {
+  } else if (OB_FAIL(index_block_row_scanner.init(*datum_utils,
                                            temp_allocator,
                                            mock_query_flag,
                                            0 /* nested offset */))) {
@@ -487,6 +475,7 @@ int ObClusteredIndexBlockWriter::make_clustered_index_micro_block_with_reuse(
   // Iterator index info and transfer it to clustered index row. We cannot reuse clustered index micro block through
   // `append_micro_block` or `append_index_micro_block`, because this clustered micro block is transformed in
   // `ObIndexBlockTreeCursor` (dispatch IO + reuse clustered micro block is worse).
+  const int64_t rowkey_column_count = micro_block_header.rowkey_column_count_;
   ObMicroIndexInfo index_info;
   ObArenaAllocator row_key_allocator(common::ObMemAttr("MakeClustRK"));
   while (OB_SUCC(ret)) {
@@ -578,16 +567,14 @@ int ObClusteredIndexBlockWriter::decompress_micro_block_data(
   bool is_compressed = false;
   ObMacroBlockReader macro_reader;
   ObMicroBlockDesMeta block_des_meta;
-  ObMicroBlockHeader header;
 
   block_des_meta.compressor_type_ = macro_meta.get_meta_val().compressor_type_;
 
   const char * micro_block_buf = micro_block_data.get_buf();
   const int64_t micro_block_size = micro_block_data.get_buf_size();
 
-  if (OB_FAIL(header.deserialize_and_check_header(micro_block_buf, micro_block_size))) {
-  } else if (OB_FAIL(macro_reader.do_decompress_data(
-                 header, block_des_meta, micro_block_buf, micro_block_size,
+  if (OB_FAIL(macro_reader.decompress_data(
+                 block_des_meta, micro_block_buf, micro_block_size,
                  micro_block_data.get_buf(), micro_block_data.get_buf_size(),
                  is_compressed, true /* need deep copy */,
                  &decompress_allocator_ /* allocator */))) {

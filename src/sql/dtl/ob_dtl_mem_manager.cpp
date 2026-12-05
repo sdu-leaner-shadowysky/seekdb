@@ -17,7 +17,7 @@
 #define USING_LOG_PREFIX SQL_DTL
 
 #include "share/rc/ob_server_runtime.h"
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_dtl_mem_manager.h"
 
 using namespace oceanbase::common;
@@ -168,21 +168,6 @@ int64_t ObDtlMemManager::avg_alloc_times()
     avg = total / times_.count();
   }
   return avg;
-}
-
-int64_t ObDtlMemManager::variance_alloc_times()
-{
-  int64_t avg = avg_alloc_times();
-  int64_t sq = 0;
-  if (0 < times_.count()) {
-    for (int i = 0; i < times_.count(); ++i) {
-      int64_t n_times = times_.at(i);
-      int64_t diff = avg - n_times;
-      sq += diff * diff;
-    }
-    sq = sq / times_.count();
-  }
-  return sq;
 }
 
 int64_t ObDtlMemManager::get_min_buffer_size()

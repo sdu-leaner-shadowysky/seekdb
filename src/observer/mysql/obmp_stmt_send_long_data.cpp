@@ -91,8 +91,6 @@ int ObMPStmtSendLongData::process()
 {
   int ret = OB_SUCCESS;
   ObSQLSessionInfo *sess = NULL;
-  bool need_response_error = true;
-  bool async_resp_used = false; // Asynchronously reply to the client by the transaction commit thread
   int64_t query_timeout = 0;
   ObSMConnection *conn = get_conn();
 
@@ -111,10 +109,6 @@ int ObMPStmtSendLongData::process()
     THIS_WORKER.set_session(sess);
     ObSQLSessionInfo::LockGuard lock_guard(session.get_query_lock());
     session.set_current_trace_id(ObCurTraceId::get_trace_id());
-    session.get_raw_audit_record().request_memory_used_ = 0;
-    sql::ObProcessMallocCallback pmcb(0,
-          session.get_raw_audit_record().request_memory_used_);
-    lib::ObMallocCallbackGuard guard(pmcb);
     int64_t runtime_version = 0;
     const ObMySQLRawPacket &pkt = reinterpret_cast<const ObMySQLRawPacket&>(req_->get_packet());
     int64_t packet_len = pkt.get_clen();
@@ -165,7 +159,6 @@ int ObMPStmtSendLongData::process()
 int ObMPStmtSendLongData::process_send_long_data_stmt(ObSQLSessionInfo &session)
 {
   int ret = OB_SUCCESS;
-  bool need_response_error = true;
   setup_wb(session);
 
   ObThreadLogLevelUtils::init(session.get_log_id_level_map());
@@ -225,7 +218,6 @@ int ObMPStmtSendLongData::do_process(ObSQLSessionInfo &session)
   {
     audit_record.exec_record_.record_end();
     audit_record.update_event_stage_state();
-    const int64_t time_cost = exec_end_timestamp_ - get_receive_timestamp();
   }
   if (enable_sqlstat) {
     sqlstat_record.record_sqlstat_end_value(

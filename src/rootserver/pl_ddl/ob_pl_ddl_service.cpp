@@ -294,7 +294,7 @@ int ObPLDDLService::drop_routine(const ObDropRoutineArg &arg,
     if (db_name.empty()) {
       ret = OB_ERR_NO_DB_SELECTED;
     } else if (OB_FAIL(ddl_service.get_runtime_schema_guard_with_version_in_inner_table(schema_guard))) {
-    } else if (OB_FAIL(ddl_service.check_parallel_ddl_conflict(schema_guard, arg))) {
+    } else if (OB_FAIL(ddl_service.check_based_schema_objects(schema_guard, arg))) {
     } else if (OB_FAIL(schema_guard.get_database_schema( db_name, db_schema))) {
     } else if (NULL == db_schema) {
       ret = OB_ERR_BAD_DATABASE;
@@ -473,7 +473,8 @@ int ObPLDDLService::create_package(const obcall::ObCreatePackageArg &arg,
               && (0 == MEMCMP(old_package_info->get_source().ptr(),
                               new_package_info.get_source().ptr(),
                               old_package_info->get_source().length()))
-              && old_package_info->get_exec_env() == new_package_info.get_exec_env()) {
+              && old_package_info->get_exec_env() == new_package_info.get_exec_env()
+              && old_package_info->get_flag() == new_package_info.get_flag()) {
             need_create = false;
             LOG_INFO("do not recreate package with same source",
                      K(ret),
@@ -1299,7 +1300,7 @@ int ObPLDDLService::check_env_before_ddl(share::schema::ObSchemaGetterGuard &sch
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_FAIL(ddl_service.check_inner_stat())) {
   } else if (OB_FAIL(ddl_service.get_runtime_schema_guard_with_version_in_inner_table(schema_guard))) {
-  } else if (OB_FAIL(ddl_service.check_parallel_ddl_conflict(schema_guard, arg))) {
+  } else if (OB_FAIL(ddl_service.check_based_schema_objects(schema_guard, arg))) {
   }
   return ret;
 }

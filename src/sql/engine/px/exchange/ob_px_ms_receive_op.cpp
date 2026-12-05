@@ -16,8 +16,9 @@
 
 #define USING_LOG_PREFIX SQL_ENG
 
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_px_ms_receive_op.h"
+#include "sql/engine/ob_sql_workarea_allocator.h"
 #include "sql/engine/px/ob_px_scheduler.h"
 
 namespace oceanbase
@@ -107,7 +108,8 @@ int ObPxMSReceiveOp::inner_open()
   int ret = OB_SUCCESS;
   lib::ContextParam param;
   param.set_mem_attr("PxMsReceiveOp",
-        ObCtxIds::WORK_AREA);
+        ObCtxIds::WORK_AREA)
+      .set_malloc_backing(get_workarea_backing_allocator());
   if (OB_FAIL(ObPxReceiveOp::inner_open())) {
   } else if (OB_FAIL(CURRENT_CONTEXT->CREATE_CONTEXT(mem_context_, param))) {
   } else if (OB_ISNULL(mem_context_)) {

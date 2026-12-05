@@ -20,7 +20,6 @@
 #include "ob_pl.h"
 #include "ob_pl_stmt.h"
 #include "lib/hash/ob_hashmap.h"
-#include "lib/alloc/ob_malloc_callback.h"
 #include "lib/lock/ob_mutex.h"
 
 namespace oceanbase
@@ -72,7 +71,7 @@ public:
     sql_proxy_(sql_proxy) {}
   virtual ~ObPLBuilder() {}
 
-  int compile(const ObStmtNodeTree *block,
+  int compile(const sql::ParsedSql &syntax,
               const uint64_t stmt_id,
               ObPLFunction &func,
               ParamStore *params,
@@ -82,6 +81,8 @@ public:
   int compile(const uint64_t id, ObPLFunction &func); //Procedure/Function interface
 
   int analyze_package(const ObString &source, const ObPLBlockNS *parent_ns,
+                      ObPLPackageAST &package_ast, bool is_for_trigger);
+  int analyze_package(const sql::ParsedSql &syntax, const ObPLBlockNS *parent_ns,
                       ObPLPackageAST &package_ast, bool is_for_trigger);
   int generate_package(const ObString &exec_env, ObPLPackageAST &package_ast, ObPLPackage &package);
   int build_package(const share::schema::ObPackageInfo &package_info, const ObPLBlockNS *parent_ns,
@@ -95,6 +96,8 @@ public:
   static int compile_type_table(const ObPLUserTypeTable &ast_type_table, ObPLExecutableUnit &unit);
   static int check_dep_schema(ObSchemaGetterGuard &schema_guard,
                               const DependenyTableStore &dep_schema_objs);
+  static int init_anonymous_scalar_type(const ObObjParam &param, bool is_prepare_protocol,
+      ObPLDataType &type);
   static int init_anonymous_ast(ObPLFunctionAST &func_ast,
                                 common::ObIAllocator &allocator,
                                 sql::ObSQLSessionInfo &session_info,

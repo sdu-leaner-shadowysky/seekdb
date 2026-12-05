@@ -15,8 +15,9 @@
  */
 
 #define USING_LOG_PREFIX STORAGE_COMPACTION
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_compaction_diagnose.h"
+#include "lib/alloc/alloc_func.h"
 #include "share/rc/ob_server_runtime.h"
 #include "ob_compaction_progress.h"
 #include "data_plane/report/ob_tablet_report.h"
@@ -152,6 +153,12 @@ int ObIDiagnoseInfoMgr::Iterator::next()
 /*
  * ObIDiagnoseInfoMgr implement
  * */
+int64_t ObIDiagnoseInfoMgr::calc_pool_memory_limit(
+    const int64_t memory_percentage, const int64_t pool_max_size)
+{
+  return std::min(lib::get_memory_budget() / 100 * memory_percentage, pool_max_size);
+}
+
 void ObIDiagnoseInfoMgr::add_compaction_info_param(char *buf, const int64_t buf_size, const char* str)
 {
   int64_t pos = strlen(buf);
@@ -184,7 +191,7 @@ int ObIDiagnoseInfoMgr::init(bool with_map,
     (void)snprintf(pool_label_, sizeof(pool_label_), "%s%s", basic_label, "Mgr");
     page_size_ = std::max(page_size, static_cast<int64_t>(INFO_PAGE_SIZE_LIMIT));
     max_size = upper_align(max_size, page_size_);
-    if (OB_FAIL(allocator_.init(ObMallocAllocator::get_instance(),
+    if (OB_FAIL(allocator_.init(lib::ObMallocAllocator::get_instance(),
                                     page_size_,
                                     lib::ObMemAttr(pool_label_),
                                     0,
@@ -930,8 +937,6 @@ int ObCompactionDiagnoseMgr::diagnose_database_tablets()
     }
     ARRAY_FOREACH_NORET(diagnose_tablets, idx) {
       normal_ = true;
-      bool need_merge = false;
-      bool weak_read_ts_ready = false;
       const ObDiagnoseTablet &diagnose_tablet = diagnose_tablets.at(idx);
       const ObTabletID &tablet_id = diagnose_tablet.tablet_id_;
       if (OB_FAIL(ret) || IS_UNKNOW_TABLET_ID(tablet_id)) {

@@ -16,6 +16,7 @@
 
 #define USING_LOG_PREFIX SQL_SESSION
 #include "sql/privilege_check/ob_privilege_check.h"
+#include "lib/utility/ob_smart_call.h"
 #include "sql/resolver/cmd/ob_load_data_stmt.h"
 
 #include "sql/resolver/ddl/ob_create_table_stmt.h"
@@ -28,6 +29,7 @@
 #include "sql/resolver/ddl/ob_drop_database_stmt.h"
 #include "sql/resolver/ddl/ob_drop_index_stmt.h"
 #include "sql/resolver/ddl/ob_drop_table_stmt.h"
+#include "sql/resolver/ddl/graph_ddl_stmt.h"
 #include "sql/resolver/dcl/ob_revoke_stmt.h"
 #include "sql/resolver/dcl/ob_set_password_stmt.h"
 #include "sql/resolver/dml/ob_update_stmt.h"
@@ -45,6 +47,10 @@
 #include "sql/resolver/ddl/ob_alter_routine_stmt.h"
 #include "sql/resolver/ddl/ob_drop_routine_stmt.h"
 #include "sql/resolver/ddl/ob_trigger_stmt.h"
+#include "sql/resolver/ddl/ob_create_package_stmt.h"
+#include "sql/resolver/ddl/ob_drop_package_stmt.h"
+#include "sql/resolver/ddl/ob_optimize_stmt.h"
+#include "sql/resolver/ddl/ob_analyze_stmt.h"
 #include "sql/resolver/dcl/ob_alter_user_role_stmt.h"
 #include "sql/optimizer/ob_optimizer_util.h"
 #include "sql/resolver/cmd/ob_merge_table_stmt.h"
@@ -310,7 +316,8 @@ int get_dml_stmt_need_privs(
         if (stmt::T_SELECT == stmt_type) {
           priv_set = OB_PRIV_SELECT;
           op_literal = ObString::make_string("SELECT");
-          if (static_cast<const ObSelectStmt*>(basic_stmt)->is_select_into_outfile()) {
+          const ObSelectStmt *select_stmt = static_cast<const ObSelectStmt*>(basic_stmt);
+          if (select_stmt->is_select_into_outfile() || select_stmt->is_select_into_dumpfile()) {
             ObNeedPriv need_priv;
             need_priv.priv_set_ = OB_PRIV_FILE;
             need_priv.priv_level_ = OB_PRIV_USER_LEVEL;
@@ -435,6 +442,26 @@ int get_alter_table_stmt_need_privs(
         ADD_NEED_PRIV(need_priv);
       }
     }
+  }
+  return ret;
+}
+
+int get_graph_ddl_stmt_need_privs(const ObSessionPrivInfo &session_priv,
+                                  const ObStmt *basic_stmt, ObIArray<ObNeedPriv> &need_privs)
+{
+  UNUSED(session_priv);
+  int ret = OB_SUCCESS;
+  if (basic_stmt == nullptr
+      || (basic_stmt->get_stmt_type() != stmt::T_CREATE_PROPERTY_GRAPH
+          && basic_stmt->get_stmt_type() != stmt::T_DROP_PROPERTY_GRAPH)) {
+    ret = OB_INVALID_ARGUMENT;
+  } else {
+    const GraphDDLStmt &graph_stmt = *static_cast<const GraphDDLStmt *>(basic_stmt);
+    ObNeedPriv need;
+    need.db_ = graph_stmt.database_name_;
+    need.priv_level_ = OB_PRIV_DB_LEVEL;
+    need.priv_set_ = basic_stmt->get_stmt_type() == stmt::T_CREATE_PROPERTY_GRAPH ? OB_PRIV_CREATE : OB_PRIV_DROP;
+    ret = need_privs.push_back(need);
   }
   return ret;
 }
@@ -700,6 +727,61 @@ int get_drop_index_stmt_need_privs(
   return ret;
 }
 
+template <typename Stmt>
+static int append_grant_or_revoke_need_privs(const Stmt *stmt, ObNeedPriv &need_priv,
+                                             ObIArray<ObNeedPriv> &need_privs)
+{
+  int ret = OB_SUCCESS;
+  need_priv.db_ = stmt->get_database_name();
+  need_priv.table_ = stmt->get_table_name();
+  need_priv.priv_set_ = stmt->get_priv_set() | OB_PRIV_GRANT;
+  need_priv.priv_level_ = stmt->get_grant_level();
+  need_priv.obj_type_ = stmt->get_object_type();
+  ADD_NEED_PRIV(need_priv);
+  #define DEF_COLUM_NEED_PRIV(priv_prefix, priv_type) \
+    ObNeedPriv priv_prefix##_need_priv;  \
+    priv_prefix##_need_priv.db_ = stmt->get_database_name(); \
+    priv_prefix##_need_priv.table_ = stmt->get_table_name(); \
+    priv_prefix##_need_priv.priv_set_ = priv_type | OB_PRIV_GRANT; \
+    priv_prefix##_need_priv.priv_level_ = OB_PRIV_TABLE_LEVEL;
+
+  DEF_COLUM_NEED_PRIV(sel, OB_PRIV_SELECT);
+  DEF_COLUM_NEED_PRIV(ins, OB_PRIV_INSERT);
+  DEF_COLUM_NEED_PRIV(upd, OB_PRIV_UPDATE);
+  DEF_COLUM_NEED_PRIV(ref, OB_PRIV_REFERENCES);
+
+  #undef DEF_COLUM_NEED_PRIV
+
+  for (int64_t i = 0; OB_SUCC(ret) && i < stmt->get_column_privs().count(); i++) {
+    const ObString &column_name = stmt->get_column_privs().at(i).first;
+    ObPrivSet priv_set = stmt->get_column_privs().at(i).second;
+    if ((stmt->get_priv_set() & priv_set) != 0) {
+      //contains in table priv already.
+    } else if (0 != (priv_set & OB_PRIV_SELECT)) {
+      ret = sel_need_priv.columns_.push_back(column_name);
+    } else if (0 != (priv_set & OB_PRIV_INSERT)) {
+      ret = ins_need_priv.columns_.push_back(column_name);
+    } else if (0 != (priv_set & OB_PRIV_UPDATE)) {
+      ret = upd_need_priv.columns_.push_back(column_name);
+    } else if (0 != (priv_set & OB_PRIV_REFERENCES)) {
+      ret = ref_need_priv.columns_.push_back(column_name);
+    }
+  }
+
+  #define ADD_COLUMN_NEED_PRIV(priv_prefix) \
+    if (OB_FAIL(ret)) { \
+    } else if (priv_prefix##_need_priv.columns_.count() != 0) { \
+      ADD_NEED_PRIV(priv_prefix##_need_priv); \
+    }
+
+  ADD_COLUMN_NEED_PRIV(sel);
+  ADD_COLUMN_NEED_PRIV(ins);
+  ADD_COLUMN_NEED_PRIV(upd);
+  ADD_COLUMN_NEED_PRIV(ref);
+  #undef ADD_COLUMN_NEED_PRIV
+  return ret;
+}
+
 int get_grant_stmt_need_privs(
     const ObSessionPrivInfo &session_priv,
     const ObStmt *basic_stmt,
@@ -723,53 +805,7 @@ int get_grant_stmt_need_privs(
     } else if (is_root_user(session_priv.user_id_)) {
       //not neccessary
     } else {
-      need_priv.db_ = stmt->get_database_name();
-      need_priv.table_ = stmt->get_table_name();
-      need_priv.priv_set_ = stmt->get_priv_set() | OB_PRIV_GRANT;
-      need_priv.priv_level_ = stmt->get_grant_level();
-      need_priv.obj_type_ = stmt->get_object_type();
-      ADD_NEED_PRIV(need_priv);
-      #define DEF_COLUM_NEED_PRIV(priv_prefix, priv_type) \
-        ObNeedPriv priv_prefix##_need_priv;  \
-        priv_prefix##_need_priv.db_ = stmt->get_database_name(); \
-        priv_prefix##_need_priv.table_ = stmt->get_table_name(); \
-        priv_prefix##_need_priv.priv_set_ = priv_type | OB_PRIV_GRANT; \
-        priv_prefix##_need_priv.priv_level_ = OB_PRIV_TABLE_LEVEL;
-
-      DEF_COLUM_NEED_PRIV(sel, OB_PRIV_SELECT);
-      DEF_COLUM_NEED_PRIV(ins, OB_PRIV_INSERT);
-      DEF_COLUM_NEED_PRIV(upd, OB_PRIV_UPDATE);
-      DEF_COLUM_NEED_PRIV(ref, OB_PRIV_REFERENCES);
-
-      #undef DEF_COLUM_NEED_PRIV
-
-      for (int64_t i = 0; OB_SUCC(ret) && i < stmt->get_column_privs().count(); i++) {
-        const ObString &column_name = stmt->get_column_privs().at(i).first;
-        ObPrivSet priv_set = stmt->get_column_privs().at(i).second;
-        if ((stmt->get_priv_set() & priv_set) != 0) {
-          //contains in table priv already.
-        } else if (0 != (priv_set & OB_PRIV_SELECT)) {
-          ret = sel_need_priv.columns_.push_back(column_name);
-        } else if (0 != (priv_set & OB_PRIV_INSERT)) {
-          ret = ins_need_priv.columns_.push_back(column_name);
-        } else if (0 != (priv_set & OB_PRIV_UPDATE)) {
-          ret = upd_need_priv.columns_.push_back(column_name);
-        } else if (0 != (priv_set & OB_PRIV_REFERENCES)) {
-          ret = ref_need_priv.columns_.push_back(column_name);
-        }
-      }
-
-      #define ADD_COLUMN_NEED_PRIV(priv_prefix) \
-        if (OB_FAIL(ret)) { \
-        } else if (priv_prefix##_need_priv.columns_.count() != 0) { \
-          ADD_NEED_PRIV(priv_prefix##_need_priv); \
-        }
-
-      ADD_COLUMN_NEED_PRIV(sel);
-      ADD_COLUMN_NEED_PRIV(ins);
-      ADD_COLUMN_NEED_PRIV(upd);
-      ADD_COLUMN_NEED_PRIV(ref);
-      #undef ADD_COLUMN_NEED_PRIV
+      ret = append_grant_or_revoke_need_privs(stmt, need_priv, need_privs);
     }
   }
   return ret;
@@ -823,53 +859,7 @@ int get_revoke_stmt_need_privs(
     } else if (stmt->get_revoke_all()) {
       //check privs at resolver
     } else {
-      need_priv.db_ = stmt->get_database_name();
-      need_priv.table_ = stmt->get_table_name();
-      need_priv.priv_set_ = stmt->get_priv_set() | OB_PRIV_GRANT;
-      need_priv.priv_level_ = stmt->get_grant_level();
-      need_priv.obj_type_ = stmt->get_object_type();
-      ADD_NEED_PRIV(need_priv);
-      #define DEF_COLUM_NEED_PRIV(priv_prefix, priv_type) \
-        ObNeedPriv priv_prefix##_need_priv;  \
-        priv_prefix##_need_priv.db_ = stmt->get_database_name(); \
-        priv_prefix##_need_priv.table_ = stmt->get_table_name(); \
-        priv_prefix##_need_priv.priv_set_ = priv_type | OB_PRIV_GRANT; \
-        priv_prefix##_need_priv.priv_level_ = OB_PRIV_TABLE_LEVEL;
-
-      DEF_COLUM_NEED_PRIV(sel, OB_PRIV_SELECT);
-      DEF_COLUM_NEED_PRIV(ins, OB_PRIV_INSERT);
-      DEF_COLUM_NEED_PRIV(upd, OB_PRIV_UPDATE);
-      DEF_COLUM_NEED_PRIV(ref, OB_PRIV_REFERENCES);
-
-      #undef DEF_COLUM_NEED_PRIV
-
-      for (int64_t i = 0; OB_SUCC(ret) && i < stmt->get_column_privs().count(); i++) {
-        const ObString &column_name = stmt->get_column_privs().at(i).first;
-        ObPrivSet priv_set = stmt->get_column_privs().at(i).second;
-        if ((stmt->get_priv_set() & priv_set) != 0) {
-          //contains in table priv already.
-        } else if (0 != (priv_set & OB_PRIV_SELECT)) {
-          ret = sel_need_priv.columns_.push_back(column_name);
-        } else if (0 != (priv_set & OB_PRIV_INSERT)) {
-          ret = ins_need_priv.columns_.push_back(column_name);
-        } else if (0 != (priv_set & OB_PRIV_UPDATE)) {
-          ret = upd_need_priv.columns_.push_back(column_name);
-        } else if (0 != (priv_set & OB_PRIV_REFERENCES)) {
-          ret = ref_need_priv.columns_.push_back(column_name);
-        }
-      }
-
-      #define ADD_COLUMN_NEED_PRIV(priv_prefix) \
-        if (OB_FAIL(ret)) { \
-        } else if (priv_prefix##_need_priv.columns_.count() != 0) { \
-          ADD_NEED_PRIV(priv_prefix##_need_priv); \
-        }
-
-      ADD_COLUMN_NEED_PRIV(sel);
-      ADD_COLUMN_NEED_PRIV(ins);
-      ADD_COLUMN_NEED_PRIV(upd);
-      ADD_COLUMN_NEED_PRIV(ref);
-      #undef ADD_COLUMN_NEED_PRIV
+      ret = append_grant_or_revoke_need_privs(stmt, need_priv, need_privs);
     }
   }
   return ret;
@@ -1035,6 +1025,74 @@ int get_routine_stmt_need_privs(
       need_priv.priv_set_ = OB_PRIV_ALTER_ROUTINE; 
       ADD_NEED_PRIV(need_priv); 
     }
+  }
+  return ret;
+}
+
+int get_table_maintenance_stmt_need_privs(
+    const ObSessionPrivInfo &session_priv,
+    const ObStmt *basic_stmt,
+    ObIArray<ObNeedPriv> &need_privs)
+{
+  UNUSED(session_priv);
+  int ret = OB_SUCCESS;
+  if (OB_ISNULL(basic_stmt)) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (stmt::T_OPTIMIZE_TABLE == basic_stmt->get_stmt_type()) {
+    const auto &tables = static_cast<const ObOptimizeTableStmt *>(basic_stmt)->get_optimize_table_arg().tables_;
+    for (int64_t i = 0; OB_SUCC(ret) && i < tables.count(); ++i) {
+      ObNeedPriv need_priv;
+      need_priv.priv_level_ = OB_PRIV_TABLE_LEVEL;
+      need_priv.db_ = tables.at(i).database_name_;
+      need_priv.table_ = tables.at(i).table_name_;
+      need_priv.priv_set_ = OB_PRIV_SELECT | OB_PRIV_INSERT;
+      ADD_NEED_PRIV(need_priv);
+    }
+  } else if (stmt::T_ANALYZE == basic_stmt->get_stmt_type()) {
+    const auto &tables = static_cast<const ObAnalyzeStmt *>(basic_stmt)->get_tables();
+    for (int64_t i = 0; OB_SUCC(ret) && i < tables.count(); ++i) {
+      ObNeedPriv need_priv;
+      need_priv.priv_level_ = OB_PRIV_TABLE_LEVEL;
+      need_priv.db_ = tables.at(i).get_database_name();
+      need_priv.table_ = tables.at(i).get_table_name();
+      need_priv.priv_set_ = OB_PRIV_SELECT | OB_PRIV_INSERT;
+      ADD_NEED_PRIV(need_priv);
+    }
+  } else {
+    ret = OB_INVALID_ARGUMENT;
+  }
+  return ret;
+}
+
+int get_package_stmt_need_privs(
+    const ObSessionPrivInfo &session_priv,
+    const ObStmt *basic_stmt,
+    ObIArray<ObNeedPriv> &need_privs)
+{
+  UNUSED(session_priv);
+  int ret = OB_SUCCESS;
+  ObNeedPriv need_priv;
+  need_priv.priv_level_ = OB_PRIV_DB_LEVEL;
+  if (OB_ISNULL(basic_stmt)) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (stmt::T_CREATE_PACKAGE == basic_stmt->get_stmt_type()
+             || stmt::T_CREATE_PACKAGE_BODY == basic_stmt->get_stmt_type()) {
+    const obcall::ObCreatePackageArg &arg =
+        static_cast<const ObCreatePackageStmt *>(basic_stmt)->get_create_package_arg();
+    need_priv.db_ = arg.db_name_;
+    need_priv.priv_set_ = OB_PRIV_CREATE_ROUTINE;
+    // A body supplies executable code for an existing specification. Replacing
+    // either part must not be authorized by CREATE ROUTINE alone.
+    if (arg.is_replace_ || arg.package_info_.is_package_body()) {
+      need_priv.priv_set_ |= OB_PRIV_ALTER_ROUTINE;
+    }
+    ADD_NEED_PRIV(need_priv);
+  } else if (stmt::T_DROP_PACKAGE == basic_stmt->get_stmt_type()) {
+    need_priv.db_ = static_cast<const ObDropPackageStmt *>(basic_stmt)->get_drop_package_arg().db_name_;
+    need_priv.priv_set_ = OB_PRIV_ALTER_ROUTINE;
+    ADD_NEED_PRIV(need_priv);
+  } else {
+    ret = OB_INVALID_ARGUMENT;
   }
   return ret;
 }
@@ -1513,10 +1571,11 @@ const ObGetStmtNeedPrivsFunc ObPrivilegeCheck::priv_check_funcs_[] =
 #undef OB_STMT_TYPE_DEF
 };
 
-int ObPrivilegeCheck::check_read_only(const ObSqlCtx &ctx,
-                                      const stmt::StmtType stmt_type,
-                                      const bool has_global_variable,
-                                      const ObStmtNeedPrivs &stmt_need_privs)
+template <typename T>
+static int check_stmt_read_only(const ObSqlCtx &ctx,
+                               const stmt::StmtType stmt_type,
+                               const bool has_global_variable,
+                               const T &stmt_need_privs)
 {
   int ret = OB_SUCCESS;
   if (OB_ISNULL(ctx.session_info_) || OB_ISNULL(ctx.schema_guard_)) {
@@ -1525,11 +1584,26 @@ int ObPrivilegeCheck::check_read_only(const ObSqlCtx &ctx,
     // super priv check
   } else {
     if (ObStmt::is_write_stmt(stmt_type, has_global_variable) &&
-        OB_FAIL(ctx.schema_guard_->verify_read_only(
-                                                    stmt_need_privs))) {
+        OB_FAIL(ctx.schema_guard_->verify_read_only(stmt_need_privs))) {
     }
   }
   return ret;
+}
+
+int ObPrivilegeCheck::check_read_only(const ObSqlCtx &ctx,
+                                      const stmt::StmtType stmt_type,
+                                      const bool has_global_variable,
+                                      const ObStmtNeedPrivs &stmt_need_privs)
+{
+  return check_stmt_read_only(ctx, stmt_type, has_global_variable, stmt_need_privs);
+}
+
+int ObPrivilegeCheck::check_read_only(const ObSqlCtx &ctx,
+                                      const stmt::StmtType stmt_type,
+                                      const bool has_global_variable,
+                                      const ObCachedStmtNeedPrivs &stmt_need_privs)
+{
+  return check_stmt_read_only(ctx, stmt_type, has_global_variable, stmt_need_privs);
 }
 
 /* New entry point for permission checking. */
@@ -1598,9 +1672,8 @@ int adjust_session_priv(ObSchemaGetterGuard &schema_guard,
   return ret;
 }
 
-int ObPrivilegeCheck::check_privilege(
-    const ObSqlCtx &ctx,
-    const ObStmtNeedPrivs &stmt_need_priv)
+template <typename T>
+static int check_stmt_privilege(const ObSqlCtx &ctx, const T &stmt_need_priv)
 {
   int ret = OB_SUCCESS;
   if (ctx.disable_privilege_check_ == PRIV_CHECK_FLAG_DISABLE) {
@@ -1628,9 +1701,108 @@ int ObPrivilegeCheck::check_privilege(
   return ret;
 }
 
+int ObPrivilegeCheck::check_privilege(
+    const ObSqlCtx &ctx,
+    const ObStmtNeedPrivs &stmt_need_priv)
+{
+  return check_stmt_privilege(ctx, stmt_need_priv);
+}
+
+int ObPrivilegeCheck::check_privilege(
+    const ObSqlCtx &ctx,
+    const ObCachedStmtNeedPrivs &stmt_need_priv)
+{
+  return check_stmt_privilege(ctx, stmt_need_priv);
+}
+
+int ObPrivilegeCheck::check_maintenance_priv(const ObSqlCtx &ctx,
+                                            const ObString &database_name,
+                                            const ObString &table_name,
+                                            const ObPrivSet required_privs)
+{
+  int ret = OB_SUCCESS;
+  ObSchemaGetterGuard *guard = const_cast<ObSchemaGetterGuard *>(ctx.schema_guard_);
+  ObSQLSessionInfo *session = ctx.session_info_;
+  if (OB_ISNULL(session) || OB_ISNULL(guard)
+      || (database_name.empty() && !table_name.empty())) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (!session->is_real_inner_session()) {
+    ObSessionPrivInfo session_priv;
+    ObArenaAllocator allocator(ObModIds::OB_TEMP_VARIABLES);
+    ObStmtNeedPrivs required(allocator);
+    ObNeedPriv need_priv;
+    need_priv.db_ = database_name;
+    need_priv.table_ = table_name;
+    need_priv.priv_set_ = required_privs;
+    need_priv.priv_level_ = database_name.empty() ? OB_PRIV_USER_LEVEL
+                          : table_name.empty() ? OB_PRIV_DB_LEVEL : OB_PRIV_TABLE_LEVEL;
+    if (OB_FAIL(guard->get_session_priv_info(session->get_priv_user_id(), database_name, session_priv))) {
+    } else if (OB_FAIL(required.need_privs_.init(1))) {
+    } else if (OB_FAIL(required.need_privs_.push_back(need_priv))) {
+    } else {
+      ret = guard->check_priv(session_priv, session->get_enable_role_array(), required);
+    }
+  }
+  return ret;
+}
+
+int ObPrivilegeCheck::append_cte_stmts(const ObDMLStmt &stmt,
+                                      bool include_unreferenced_ctes,
+                                      ObIArray<ObSelectStmt *> &visited_ctes,
+                                      ObIArray<ObSelectStmt *> &child_stmts)
+{
+  int ret = OB_SUCCESS;
+  const ObIArray<TableItem *> &items = include_unreferenced_ctes
+      ? stmt.get_cte_definitions() : stmt.get_table_items();
+  for (int64_t i = 0; OB_SUCC(ret) && i < items.count(); ++i) {
+    const TableItem *table_item = items.at(i);
+    if (OB_ISNULL(table_item)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if ((include_unreferenced_ctes || table_item->is_temp_table())
+               && OB_NOT_NULL(table_item->ref_query_)
+               && !has_exist_in_array(visited_ctes, table_item->ref_query_)) {
+      if (OB_FAIL(visited_ctes.push_back(table_item->ref_query_))) {
+      } else if (OB_FAIL(child_stmts.push_back(table_item->ref_query_))) {
+      }
+    }
+  }
+  return ret;
+}
+
+int ObPrivilegeCheck::get_cte_definition_need_privs(const ObSQLSessionInfo &session_info,
+                                                   const ObDMLStmt &stmt,
+                                                   ObIArray<ObSelectStmt *> &visited_ctes,
+                                                   ObIArray<ObNeedPriv> &need_privs)
+{
+  int ret = OB_SUCCESS;
+  ObSEArray<ObSelectStmt *, 4> cte_stmts;
+  ObSessionPrivInfo session_priv;
+  const bool include_unreferenced_ctes = true;
+  if (OB_FAIL(append_cte_stmts(stmt, include_unreferenced_ctes, visited_ctes, cte_stmts))) {
+  } else if (!cte_stmts.empty() && OB_FAIL(session_info.get_session_priv_info(session_priv))) {
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < cte_stmts.count(); ++i) {
+    if (OB_FAIL(SMART_CALL(get_stmt_need_privs(session_priv, cte_stmts.at(i),
+                                               include_unreferenced_ctes, need_privs, visited_ctes)))) {
+    }
+  }
+  return ret;
+}
+
 int ObPrivilegeCheck::get_stmt_need_privs(const ObSessionPrivInfo &session_priv,
                                           const ObStmt *basic_stmt,
                                           ObIArray<ObNeedPriv> &need_privs)
+{
+  ObSEArray<ObSelectStmt *, 4> visited_ctes;
+  return get_stmt_need_privs(session_priv, basic_stmt, false /* include_unreferenced_ctes */,
+                             need_privs, visited_ctes);
+}
+
+int ObPrivilegeCheck::get_stmt_need_privs(const ObSessionPrivInfo &session_priv,
+                                          const ObStmt *basic_stmt,
+                                          bool include_unreferenced_ctes,
+                                          ObIArray<ObNeedPriv> &need_privs,
+                                          ObIArray<ObSelectStmt *> &visited_ctes)
 {
   int ret = OB_SUCCESS;
   const ObDMLStmt *dml_stmt = NULL;
@@ -1644,6 +1816,7 @@ int ObPrivilegeCheck::get_stmt_need_privs(const ObSessionPrivInfo &session_priv,
   } else if ((dml_stmt = dynamic_cast<const ObDMLStmt*>(basic_stmt))) {
     ObArray<ObSelectStmt*> child_stmts;
     if (OB_FAIL(dml_stmt->get_child_stmts(child_stmts))) {
+    } else if (OB_FAIL(append_cte_stmts(*dml_stmt, include_unreferenced_ctes, visited_ctes, child_stmts))) {
     }
     for (int64_t i = 0; OB_SUCC(ret) && i < child_stmts.count(); ++i) {
       const ObSelectStmt *sub_stmt = child_stmts.at(i);
@@ -1651,7 +1824,8 @@ int ObPrivilegeCheck::get_stmt_need_privs(const ObSessionPrivInfo &session_priv,
         ret = OB_ERR_UNEXPECTED;
       } else if (sub_stmt->is_view_stmt() && ObStmt::is_dml_stmt(basic_stmt->get_stmt_type())) {
         //do not check privilege of view stmt
-      } else if (OB_FAIL(get_stmt_need_privs(session_priv, sub_stmt, need_privs))) {
+      } else if (OB_FAIL(SMART_CALL(get_stmt_need_privs(session_priv, sub_stmt,
+                                                      include_unreferenced_ctes, need_privs, visited_ctes)))) {
       } else {
         //do nothing
       }

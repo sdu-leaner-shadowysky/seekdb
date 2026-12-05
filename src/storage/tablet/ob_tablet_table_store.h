@@ -150,8 +150,6 @@ public:
     return (is_mds && table.is_mds_sstable()) || (!is_mds && table.is_minor_sstable());
   }
 
-  int inc_macro_ref() const;
-  void dec_macro_ref() const;
   // called by SSTable Garbage Collector Thread
   int need_remove_old_table(
       const int64_t multi_version_start,
@@ -311,17 +309,12 @@ private:
       const ObSSTableArray &old_tables,
       ObSSTableArray &new_tables) const;
   int get_mini_minor_sstables_(ObTableStoreIterator &iter) const;
-  static int adjust_sstable_start_scn_(
-      ObSSTable &sstable,
-      ObArenaAllocator &allocator,
-      const share::SCN start_scn,
-      ObSSTable *&copied_sstable);
 
 public:
   static const int64_t TABLE_STORE_VERSION = 0x0105;
   static const int64_t MAX_SSTABLE_CNT = 192;
-  // limit table store memory size to one ACHUNK
-  static const int64_t MAX_TABLE_STORE_MEMORY_SIZE= lib::ACHUNK_SIZE - lib::AOBJECT_META_SIZE;
+  // Preserve the existing budget for caching table-store metadata.
+  static const int64_t MAX_TABLE_STORE_MEMORY_SIZE = 2080704;
   static const int64_t EMERGENCY_SSTABLE_CNT = 48;
   static const int64_t EMERGENCY_INC_MAJOR_TABLE_CNT = 16;
 private:
@@ -357,31 +350,16 @@ private:
        const int64_t buf_len,
        int64_t &pos) const;
 
-  void ddl_kv_to_string(
+  void table_to_string(
        ObDDLKV *table,
        const char* table_arr,
        char *buf,
        const int64_t buf_len,
        int64_t &pos) const;
 
+  template <typename Array>
   void print_arr(
-      const ObSSTableArray &tables,
-      const char* table_arr,
-      char *buf,
-      const int64_t buf_len,
-      int64_t &pos,
-      bool &is_print) const;
-
-  void print_mem(
-      const ObMemtableArray &tables,
-      const char* table_arr,
-      char *buf,
-      const int64_t buf_len,
-      int64_t &pos,
-      bool &is_print) const;
-
-  void print_ddl_mem(
-      const ObDDLKVArray &tables,
+      const Array &tables,
       const char* table_arr,
       char *buf,
       const int64_t buf_len,

@@ -18,6 +18,7 @@
 #define OCEANBASE_COMMON_OB_DEFINE_H_
 // common system headers
 #include <stdint.h>  // for int64_t etc.
+#include <inttypes.h>
 #include <stdio.h>
 #ifndef _WIN32
 #include <sys/syscall.h>
@@ -51,6 +52,9 @@ typedef int mode_t;
 // Windows doesn't have POSIX fsync(); _commit() is the equivalent for file descriptors
 #ifndef fsync
 #define fsync(fd) _commit(fd)
+#endif
+#ifndef sched_yield
+#define sched_yield() SwitchToThread()
 #endif
 // Windows setsockopt() expects 'const char*' for optval; POSIX uses 'const void*'
 // Provide a wrapper so callers can use void*/const void* naturally
@@ -116,7 +120,7 @@ static inline int ob_win_setsockopt(SOCKET s, int level, int optname,
 #endif
 #endif
 // Platform-specific headers - pthread
-#if defined(__APPLE__) || defined(_WIN32) || defined(__EMSCRIPTEN__)
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
 #include <pthread.h>
 #endif
 // Define __INT64_C if not available (e.g., on macOS)
@@ -254,7 +258,6 @@ const char *const OB_SEEKDB_NAME = "seekdb";
 const char *const OB_COMPATIBILITY_VERSION = "4.3.5.3";
 
 // See ObDeviceHealthStatus for more information
-const int64_t OB_MAX_DEVICE_HEALTH_STATUS_STR_LENGTH = 20;
 
 typedef int64_t ObDateTime;
 typedef int64_t ObPreciseDateTime;
@@ -607,9 +610,9 @@ const uint64_t OB_COUNT_AGG_PD_COLUMN_ID = INT32_MAX - 1;
 
 const int64_t OB_MAX_AUTOINC_SEQ_VALUE = (1LL << 40) - 1; // max value for 40bit
 
-const char *const OB_UPDATE_MSG_FMT = "Rows matched: %ld  Changed: %ld  Warnings: %ld";
-const char *const OB_INSERT_MSG_FMT = "Records: %ld  Duplicates: %ld  Warnings: %ld";
-const char *const OB_LOAD_DATA_MSG_FMT = "Records: %ld  Deleted: %ld  Skipped: %ld  Warnings: %ld";
+const char *const OB_UPDATE_MSG_FMT = "Rows matched: %" PRId64 "  Changed: %" PRId64 "  Warnings: %" PRId64 "";
+const char *const OB_INSERT_MSG_FMT = "Records: %" PRId64 "  Duplicates: %" PRId64 "  Warnings: %" PRId64 "";
+const char *const OB_LOAD_DATA_MSG_FMT = "Records: %" PRId64 "  Deleted: %" PRId64 "  Skipped: %" PRId64 "  Warnings: %" PRId64 "";
 const char OB_PADDING_CHAR = ' ';
 const char OB_PADDING_BINARY = '\0';
 const char *const OB_VALUES = "__values";
@@ -812,11 +815,7 @@ const char *const OB_SERVER_RUNTIME_NAME = "sys";
 const char *const OB_SYS_HOST_NAME = "%";
 const char *const OB_DEFAULT_HOST_NAME = "%";
 const char *const OB_DIAG_RUNTIME_NAME = "diag";
-#ifdef ERRSIM
-const int64_t OB_MAX_DDL_BUILD_TIMEOUT = 30L * 60L * 1000L * 1000L; // 30 minutes
-#else
 const int64_t OB_MAX_DDL_BUILD_TIMEOUT = 7LL * 24LL * 60LL * 60LL * 1000LL * 1000LL; // 7days
-#endif
 
 const int64_t OB_MAX_PARTITION_SHARDING_LENGTH = 10;
 
@@ -1952,14 +1951,6 @@ OB_INLINE char* ob_get_origin_thread_name()
   thread_local char ori_tname[oceanbase::OB_THREAD_NAME_BUF_LEN] = {0};
   return ori_tname;
 }
-// used to control how to generate and get schema version
-// relyed by ddl_helper
-OB_INLINE bool& ob_batch_generate_schema_version()
-{
-  thread_local bool batch_generate_schema_version = false;
-  return batch_generate_schema_version;
-}
-
 OB_INLINE char* ob_get_extended_thread_name()
 {
   thread_local char ext_tname[oceanbase::OB_EXTENED_THREAD_NAME_BUF_LEN] = {0};
@@ -2004,18 +1995,6 @@ inline bool is_x86() {
 #define DISABLE_WARNING_GCC(option) DO_PRAGMA(GCC diagnostic ignored option)
 #define DISABLE_WARNING_GCC_POP _Pragma("GCC diagnostic pop")
 #define DISABLE_WARNING_GCC_ATTRIBUTES DISABLE_WARNING_GCC("-Wattributes")
-
-extern "C" {
-// Portable timed wait with relative timeout in microseconds.
-// On macOS, uses pthread_cond_timedwait_relative_np to avoid clock drift issues.
-// On Linux, computes absolute time using the specified clock and uses pthread_cond_timedwait.
-// use_monotonic: true for CLOCK_MONOTONIC (when pthread_cond uses pthread_condattr_setclock),
-//                false for CLOCK_REALTIME (when pthread_cond uses default attr).
-extern int ob_pthread_cond_timedwait_us(pthread_cond_t *__restrict __cond,
-                                        pthread_mutex_t *__restrict __mutex,
-                                        int64_t timeout_us,
-                                        bool use_monotonic = false);
-}
 
 
 #endif // OCEANBASE_COMMON_DEFINE_H_

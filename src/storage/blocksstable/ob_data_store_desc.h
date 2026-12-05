@@ -16,7 +16,7 @@
 #ifndef OB_STORAGE_BLOCK_SSTABLE_DATA_STORE_DESC_H_
 #define OB_STORAGE_BLOCK_SSTABLE_DATA_STORE_DESC_H_
 #include "storage/compaction/ob_compaction_util.h"
-#include "storage/blocksstable/index_block/ob_index_block_util.h"
+#include "data_plane/blocksstable/ob_index_block_util.h"
 #include "storage/blocksstable/ob_datum_row.h"
 #include "storage/blocksstable/ob_sstable_macro_block_header.h"
 #include "storage/blocksstable/ob_block_sstable_struct.h"
@@ -24,6 +24,8 @@
 #include "common/ob_tablet_id.h"
 #include "common/ob_store_format.h"
 #include "share/scn.h"
+
+namespace oceanbase::storage_io { struct BlockOwner; }
 
 namespace oceanbase
 {
@@ -54,6 +56,7 @@ public:
   ObStaticDataStoreDesc();
   ~ObStaticDataStoreDesc() { reset(); }
   int init(
+    storage_io::BlockOwner &blocks,
     const bool is_ddl,
     const share::schema::ObMergeSchema &merge_schema,
     const common::ObTabletID tablet_id,
@@ -90,9 +93,10 @@ private:
   OB_INLINE void init_block_size(const share::schema::ObMergeSchema &merge_schema);
   static const int64_t DEFAULT_RESERVE_PERCENT = 90;
   static const int64_t MIN_RESERVED_SIZE = 1024; //1KB;
-  static const ObCompressorType DEFAULT_MINOR_COMPRESSOR_TYPE = ObCompressorType::ZSTD_1_3_8_COMPRESSOR;
+  static const ObCompressorType DEFAULT_MINOR_COMPRESSOR_TYPE = ObCompressorType::ZSTD_COMPRESSOR;
   bool operator==(const ObStaticDataStoreDesc &other) const; // for unittest
 public:
+  storage_io::BlockOwner *blocks_;
   bool is_ddl_; // only used to print ERROR or WARN log
   compaction::ObMergeType merge_type_;
   ObCompressorType compressor_type_;
@@ -170,6 +174,7 @@ public:
            const share::schema::ObMergeSchema &schema,
            const ObRowStoreType row_store_type);
   bool is_valid() const;
+  storage_io::BlockOwner &block_file() const { return *static_desc_->blocks_; }
   void reset();
   // CAREFUL! static_desc_/col_desc_ are pointer
   int shallow_copy(const ObDataStoreDesc &desc);
@@ -278,7 +283,6 @@ private:
   int cal_row_store_type(
       const ObRowStoreType row_store_type,
       const compaction::ObMergeType merge_type);
-  int get_emergency_row_store_type();
 public:
   ObStaticDataStoreDesc *static_desc_;
   ObColDataStoreDesc *col_desc_;
@@ -313,6 +317,7 @@ struct ObWholeDataStoreDesc
     const ObStaticDataStoreDesc &static_desc,
     const share::schema::ObMergeSchema &merge_schema);
   int init(
+    storage_io::BlockOwner &blocks,
     const bool is_ddl,
     const share::schema::ObMergeSchema &merge_schema,
     const common::ObTabletID tablet_id,

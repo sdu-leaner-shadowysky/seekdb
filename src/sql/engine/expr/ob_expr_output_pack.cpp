@@ -245,7 +245,7 @@ int ObExprOutputPack::convert_text_value_charset(common::ObObj& value,
         if (OB_FAIL(loc.get_lob_data_byte_len(lob_data_byte_len))) {
         } else if (OB_FAIL(new_tmp_lob.init(lob_data_byte_len * 4))) {
         } else if (OB_FAIL(new_tmp_lob.get_reserved_buffer(buf, buf_len))) {
-        } else if (OB_FAIL(convert_string_charset(data_str, from_collation_type, to_collation_type,
+        } else if (OB_FAIL(ObCharsetUtils::convert_with_replacement(data_str, from_collation_type, to_collation_type,
                                                   buf, buf_len, result_len))) {
         } else if (OB_FAIL(new_tmp_lob.lseek(result_len, 0))) {
         } else {
@@ -291,41 +291,6 @@ int ObExprOutputPack::process_lob_locator_results(common::ObObj& value,
       }
       // remove has lob header flag
       value.set_lob_value(dst_type, data.ptr(), static_cast<int32_t>(data.length()));
-    }
-  }
-  return ret;
-}
-
-int ObExprOutputPack::convert_string_charset(const common::ObString &in_str,
-                                             const ObCollationType in_cs_type,
-                                             const ObCollationType out_cs_type,
-                                             char *buf, int32_t buf_len, uint32_t &result_len)
-{
-  int ret = OB_SUCCESS;
-  ret = ObCharset::charset_convert(in_cs_type, in_str.ptr(),
-        in_str.length(),out_cs_type, buf, buf_len, result_len);
-  if (OB_SUCCESS != ret) {
-    int32_t str_offset = 0;
-    int64_t buf_offset = 0;
-    ObString question_mark = ObCharsetUtils::get_const_str(out_cs_type, '?');
-    while (str_offset < in_str.length() && buf_offset + question_mark.length() <= buf_len) {
-      int64_t offset = ObCharset::charpos(in_cs_type, in_str.ptr() + str_offset,
-                                          in_str.length() - str_offset, 1);
-      ret = ObCharset::charset_convert(in_cs_type, in_str.ptr() + str_offset, offset, out_cs_type,
-                                       buf + buf_offset, buf_len - buf_offset, result_len);
-      str_offset += offset;
-      if (OB_SUCCESS == ret) {
-        buf_offset += result_len;
-      } else {
-        MEMCPY(buf + buf_offset, question_mark.ptr(), question_mark.length());
-        buf_offset += question_mark.length();
-      }
-    }
-    if (str_offset < in_str.length()) {
-      ret = OB_SIZE_OVERFLOW;
-    } else {
-      result_len = buf_offset;
-      ret = OB_SUCCESS;
     }
   }
   return ret;
@@ -405,7 +370,7 @@ int ObExprOutputPack::process_oneline(const ObExpr &expr, ObEvalCtx &ctx, ObSQLS
               ? obmysql::MYSQL_PROTOCOL_TYPE::BINARY : obmysql::MYSQL_PROTOCOL_TYPE::TEXT;
   const int64_t cell_count = expr.arg_cnt_ - 1;
   ObSEArray<obmysql::ObMySQLCellValue, 16> values;
-  ObSEArray<NioMysqlCellView, 16> views;
+  ObSEArray<oceanbase::nio::NioMysqlCellView, 16> views;
   expr.cur_str_resvered_buf(ctx, buffer, len);
   if (OB_ISNULL(buffer) || len <= 0 || cell_count <= 0) {
     ret = OB_ERR_UNEXPECTED;
@@ -415,32 +380,32 @@ int ObExprOutputPack::process_oneline(const ObExpr &expr, ObEvalCtx &ctx, ObSQLS
                                       schema_guard, encode_type, values))) {
   } else {
     for (int64_t i = 0; OB_SUCC(ret) && i < values.count(); ++i) {
-      NioMysqlCellView view = {};
+      oceanbase::nio::NioMysqlCellView view = {};
       if (OB_FAIL(query::build_nio_mysql_cell_view(values.at(i), view))) {
       } else if (OB_FAIL(views.push_back(view))) {
       }
     }
     if (OB_SUCC(ret)) {
-      NioMysqlRowView row_view = {};
+      oceanbase::nio::NioMysqlRowView row_view = {};
       row_view.cells = &views.at(0);
       row_view.cell_count = views.count();
       if (OB_FAIL(query::get_nio_mysql_row_protocol(encode_type,
                                                     row_view.protocol))) {
       } else {
         int frame_ret =
-            nio_encode_mysql_packed_row_blob(buffer, len, &row_view, &blob_len);
-        if (NIO_FRAME_NEED_MORE == frame_ret) {
+            oceanbase::nio::encode_mysql_packed_row_blob(buffer, len, &row_view, &blob_len);
+        if (static_cast<int32_t>(oceanbase::nio::FrameStatus::NeedMore) == frame_ret) {
           if (blob_len <= 0 || blob_len >= MAX_PACK_LEN) {
             ret = OB_SIZE_OVERFLOW;
           } else if (OB_ISNULL(buffer = expr.get_str_res_mem(ctx, blob_len))) {
             ret = OB_ALLOCATE_MEMORY_FAILED;
           } else {
             len = blob_len;
-            frame_ret = nio_encode_mysql_packed_row_blob(buffer, len, &row_view,
+            frame_ret = oceanbase::nio::encode_mysql_packed_row_blob(buffer, len, &row_view,
                                                          &blob_len);
           }
         }
-        if (OB_SUCC(ret) && NIO_FRAME_OK != frame_ret) {
+        if (OB_SUCC(ret) && static_cast<int32_t>(oceanbase::nio::FrameStatus::Ok) != frame_ret) {
           ret = OB_ERR_UNEXPECTED;
         }
       }

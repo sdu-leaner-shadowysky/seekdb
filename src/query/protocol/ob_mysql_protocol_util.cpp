@@ -23,6 +23,7 @@
 #include "common/json_type/ob_json_bin.h"
 #include "common/timezone/ob_time_convert.h"
 #include "lib/allocator/ob_allocator.h"
+#include "lib/utility/ob_fast_convert.h"
 #include "lib/allocator/page_arena.h"
 #include "lib/geometry/ob_geo_wkb_define.h"
 
@@ -467,7 +468,6 @@ int ObSMUtils::build_cell_value(const ObObj &obj, MYSQL_PROTOCOL_TYPE type,
         ObJsonBin json_bin(value.ptr(), value.length(), &allocator);
         ObIJsonBase *json_base = &json_bin;
         ObJsonBuffer json_buf(&allocator);
-        json_bin.set_seek_flag(true);
         if (OB_FAIL(json_bin.reset_iter())) {
         } else if (OB_FAIL(json_base->print(json_buf, true, value.length()))) {
         } else {
@@ -687,17 +687,6 @@ int get_map(ObObjType ob_type, const ObMySQLTypeMap *&map)
   return ret;
 }
 
-int ObSMUtils::get_type_length(ObObjType ob_type, int64_t &length)
-{
-  const ObMySQLTypeMap *map = NULL;
-  int ret = OB_SUCCESS;
-
-  if ((ret = get_map(ob_type, map)) == OB_SUCCESS) {
-    length = map->length;
-  }
-  return ret;
-}
-
 int ObSMUtils::get_mysql_type(ObObjType ob_type, EMySQLFieldType &mysql_type,
                               uint16_t &flags, ObScale &num_decimals)
 {
@@ -820,6 +809,7 @@ int ObSMUtils::get_ob_type(ObObjType &ob_type, EMySQLFieldType mysql_type, const
     case EMySQLFieldType::MYSQL_TYPE_LONG_BLOB:
       ob_type = ObLongTextType;
       break;
+    case EMySQLFieldType::MYSQL_TYPE_DECIMAL:
     case EMySQLFieldType::MYSQL_TYPE_NEWDECIMAL:
       ob_type = ObNumberType;
       break;

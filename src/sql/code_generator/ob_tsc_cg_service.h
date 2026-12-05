@@ -43,6 +43,14 @@ public:
   { }
 
   int generate_tsc_ctdef(ObLogTableScan &op, ObTableScanCtDef &tsc_ctdef);
+  // Graph reverse traversal uses a separate local adjacency index, without
+  // changing the relational edge scan selected for forward traversal.
+  int generate_graph_reverse_edge_ctdef(
+      const ObLogTableScan &op,
+      uint64_t reverse_index_id,
+      const common::ObIArray<ObRawExpr *> &base_rowkey_exprs,
+      const ObTableScanCtDef &forward_ctdef,
+      ObTableScanCtDef &reverse_ctdef);
   int generate_agent_vt_access_meta(const ObLogTableScan &op, ObTableScanSpec &spec);
   int generate_tsc_filter(const ObLogTableScan &op, ObTableScanSpec &spec);
   int generate_pd_storage_flag(const ObLogPlan *log_plan,
@@ -139,9 +147,20 @@ private:
                             common::ObIArray<ObExpr *> &domain_id_expr,
                             common::ObIArray<uint64_t> &domain_id_col_ids,
                             bool &has_rowscn);
-  int generate_pushdown_aggr_ctdef(const ObLogTableScan &op, const DASScanCGCtx &cg_ctx, ObDASScanCtDef &scan_ctdef);
+  int generate_pushdown_aggr_ctdef(const ObLogTableScan &op,
+                                  const DASScanCGCtx &cg_ctx,
+                                  ObDASScanCtDef &scan_ctdef,
+                                  common::ObIArray<uint64_t> &aggregate_column_ids,
+                                  common::ObIArray<uint64_t> &group_by_column_ids);
   int generate_das_scan_ctdef(const ObLogTableScan &op, const DASScanCGCtx &cg_ctx, ObDASScanCtDef &scan_ctdef, bool &has_rowscn);
-  int generate_table_param(const ObLogTableScan &op, const DASScanCGCtx &cg_ctx, ObDASScanCtDef &scan_ctdef, common::ObIArray<uint64_t> &tsc_out_cols);
+  int generate_graph_lookup_ctdef(const ObLogTableScan &op,
+                                  ObTableScanCtDef &tsc_ctdef);
+  int generate_table_param(const ObLogTableScan &op,
+                           const DASScanCGCtx &cg_ctx,
+                           ObDASScanCtDef &scan_ctdef,
+                           const common::ObIArray<uint64_t> &aggregate_column_ids,
+                           const common::ObIArray<uint64_t> &group_by_column_ids,
+                           common::ObIArray<uint64_t> &tsc_out_cols);
   int extract_das_output_column_ids(const ObLogTableScan &op,
                                     ObDASScanCtDef &scan_ctdef,
                                     const ObTableSchema &index_schema,
@@ -206,7 +225,8 @@ private:
                                             ObIArray<uint64_t> &output_cids);
   int generate_text_ir_pushdown_expr_ctdef(const ObTextRetrievalInfo &tr_info,
                                            const ObLogTableScan &op,
-                                           ObDASScanCtDef &scan_ctdef);
+                                           ObDASScanCtDef &scan_ctdef,
+                                           common::ObIArray<uint64_t> &aggregate_column_ids);
   int generate_text_ir_spec_exprs(const ObTextRetrievalInfo &tr_info,
                                   ObDASIRScanCtDef &text_ir_scan_ctdef);
   int check_skip_index_validity(const ObTextRetrievalInfo &tr_info, bool &is_valid) const;
@@ -282,14 +302,6 @@ private:
                                    ObDASBaseCtDef *ir_scan_ctdef,
                                    ObExpr *doc_id_expr,
                                    ObDASIRAuxLookupCtDef *&aux_lookup_ctdef);
-  int generate_das_scan_ctdef_with_doc_id(const ObLogTableScan &op,
-                                          ObTableScanCtDef &tsc_ctdef,
-                                          ObDASScanCtDef *scan_ctdef,
-                                          ObDASAttachCtDef *&domain_id_merge_ctdef);
-  int generate_das_scan_ctdef_with_vec_vid(const ObLogTableScan &op,
-                                           ObTableScanCtDef &tsc_ctdef,
-                                           ObDASScanCtDef *scan_ctdef,
-                                           ObDASAttachCtDef *&domain_id_merge_ctdef);
   int generate_das_scan_ctdef_with_domain_id(const ObLogTableScan &op,
                                              ObTableScanCtDef &tsc_ctdef,
                                              ObDASScanCtDef *scan_ctdef,

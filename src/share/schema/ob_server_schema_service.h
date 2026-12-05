@@ -76,12 +76,12 @@ struct SchemaKey
     uint64_t outline_id_;
     uint64_t routine_id_;
     uint64_t package_id_;
-    uint64_t udt_id_;
     uint64_t trigger_id_;
     uint64_t mock_fk_parent_table_id_;
     uint64_t routine_type_;
     uint64_t column_priv_id_;
     uint64_t ai_model_id_;
+    uint64_t graph_id_;
   };
   union {
     common::ObString table_name_;
@@ -105,7 +105,6 @@ struct SchemaKey
                K_(schema_version),
                K_(package_id),
                K_(trigger_id),
-               K_(udt_id),
                K_(grantee_id),
                K_(grantor_id),
                K_(col_id),
@@ -198,6 +197,7 @@ struct SchemaKey
   {
     return ObColumnPrivIdKey(column_priv_id_);
   }
+  uint64_t get_graph_key() const { return graph_id_; }
   ObAiModelId get_ai_model_key() const
   {
     return ObAiModelId(ai_model_id_);
@@ -319,8 +319,8 @@ public:
   SCHEMA_KEY_FUNC(package);
   SCHEMA_KEY_FUNC(routine);
   SCHEMA_KEY_FUNC(trigger);
-  SCHEMA_KEY_FUNC(udt);
   SCHEMA_KEY_FUNC(ai_model);
+  SCHEMA_KEY_FUNC(graph);
   #undef SCHEMA_KEY_FUNC
 
   struct db_priv_hash_func
@@ -551,10 +551,10 @@ public:
   SCHEMA_KEYS_DEF(routine, RoutineKeys);
   SCHEMA_KEYS_DEF(package, PackageKeys);
   SCHEMA_KEYS_DEF(trigger, TriggerKeys);
-  SCHEMA_KEYS_DEF(udt, UDTKeys);
   SCHEMA_KEYS_DEF(sys_variable, SysVariableKeys);
   SCHEMA_KEYS_DEF(mock_fk_parent_table, MockFKParentTableKeys);
   SCHEMA_KEYS_DEF(ai_model, AiModelKeys);
+  SCHEMA_KEYS_DEF(graph, GraphKeys);
   #undef SCHEMA_KEYS_DEF
   typedef common::hash::ObHashSet<SchemaKey, common::hash::NoPthreadDefendMode,
       db_priv_hash_func, db_priv_equal_to> DBPrivKeys;
@@ -608,9 +608,6 @@ public:
     ColumnPrivKeys del_column_priv_keys_;
     // virtual table or sys view
     common::ObArray<uint64_t> non_sys_table_ids_;
-    // udt
-    UDTKeys new_udt_keys_;
-    UDTKeys del_udt_keys_;
     // sys_variable
     SysVariableKeys new_sys_variable_keys_;
     SysVariableKeys del_sys_variable_keys_;
@@ -633,6 +630,8 @@ public:
     // ai model
     AiModelKeys new_ai_model_keys_;
     AiModelKeys del_ai_model_keys_;
+    GraphKeys new_graph_keys_;
+    GraphKeys del_graph_keys_;
 
     int create(int64_t bucket_size);
 
@@ -659,6 +658,7 @@ public:
     common::ObArray<ObSimpleMockFKParentTableSchema> simple_mock_fk_parent_table_schemas_;
     common::ObArray<ObTableSchema *> non_sys_tables_;
     common::ObArray<ObAiModelSchema> simple_ai_model_schemas_;
+    common::ObArray<GraphSchema> simple_graph_schemas_;
     common::ObArenaAllocator allocator_;
   };
 
@@ -713,7 +713,6 @@ protected:
   int init_schema_struct();
   int init_runtime_basic_schema();
 
-  int destroy_schema_struct();
 
   bool need_construct_aux_infos_(const ObTableSchema &table_schema);
   int construct_aux_infos_(
@@ -813,13 +812,13 @@ private:
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(routine);
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(package);
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(trigger);
-  GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(udt);
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(sys_variable);
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(sys_priv);
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(obj_priv);
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(obj_mysql_priv);
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(mock_fk_parent_table);
   GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(ai_model);
+  GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE(graph);
 #undef GET_INCREMENT_SCHEMA_KEY_FUNC_DECLARE
 
 
@@ -846,6 +845,7 @@ private:
   APPLY_SCHEMA_TO_CACHE(obj_mysql_priv, ObPrivMgr);
   APPLY_SCHEMA_TO_CACHE(mock_fk_parent_table, ObMockFKParentTableMgr);
   APPLY_SCHEMA_TO_CACHE(ai_model, ObSchemaMgr);
+  APPLY_SCHEMA_TO_CACHE(graph, ObSchemaMgr);
 #undef APPLY_SCHEMA_TO_CACHE
 
   // replay log

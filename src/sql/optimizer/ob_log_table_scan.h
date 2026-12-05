@@ -59,8 +59,6 @@ struct ObTextRetrievalInfo
     related_doc_cnt_(NULL),
     total_doc_cnt_(NULL),
     doc_token_cnt_(NULL),
-    avg_doc_token_cnt_(NULL),
-    relevance_expr_(NULL),
     column_boost_idx_(-1)
   { }
   ~ObTextRetrievalInfo() {}
@@ -91,8 +89,6 @@ struct ObTextRetrievalInfo
   ObAggFunRawExpr *related_doc_cnt_;  // count(token_cnt_column)
   ObAggFunRawExpr *total_doc_cnt_;  // count(doc_id_column) or count(data_table_rows)
   ObAggFunRawExpr *doc_token_cnt_;  // sum(token_cnt_column) or the number of doc_length_column_
-  ObRawExpr *avg_doc_token_cnt_; // avg(token_cnt_column) group by doc_id, average doc length
-  ObRawExpr *relevance_expr_; // BM25
   int column_boost_idx_;
 };
 
@@ -405,8 +401,7 @@ public:
         multivalue_type_(-1),
         is_tsc_with_vid_(false),
         rowkey_vid_tid_(common::OB_INVALID_ID),
-        index_prefix_(-1),
-        is_scan_resumable_(false)
+        index_prefix_(-1)
   {
   }
 
@@ -589,6 +584,13 @@ public:
    */
   inline common::ObIArray<ObRawExpr *> &get_access_exprs()
   { return access_exprs_; }
+
+  // Runtime consumers such as GraphExpand may read a DAS scan directly
+  // without exposing every required column through the relational parent.
+  int add_runtime_access_expr(ObRawExpr *expr)
+  { return common::add_var_to_array_no_dup(runtime_access_exprs_, expr); }
+  const common::ObIArray<ObRawExpr *> &get_runtime_access_exprs() const
+  { return runtime_access_exprs_; }
 
 // removal it in cg layer, up to opt layer.
   inline const common::ObIArray<uint64_t> &get_ddl_output_column_ids() const
@@ -1023,9 +1025,9 @@ public:
   int try_adjust_scan_direction(const ObIArray<OrderItem> &sort_keys);
   int set_scan_order();
   int check_is_dbms_calc_partition_expr(const ObRawExpr &expr, bool &is_true);
-
-  bool is_scan_resumable() { return is_scan_resumable_; }
-  void set_scan_resumable(bool value) { is_scan_resumable_ = value; }
+  bool needs_graph_vertex_lookup() const { return needs_graph_vertex_lookup_; }
+  void set_needs_graph_vertex_lookup(bool value)
+  { needs_graph_vertex_lookup_ = value; }
 private: // member functions
   //called when index_back_ set
   int pick_out_query_range_exprs();
@@ -1038,6 +1040,7 @@ private: // member functions
   int print_limit_offset_annotation(char *buf, int64_t buf_len, int64_t &pos, ExplainType type);
   int print_ranges(char *buf, int64_t buf_len, int64_t &pos, const ObIArray<ObNewRange> &ranges);
   virtual int explain_index_selection_info(char *buf, int64_t &buf_len, int64_t &pos);
+  int explain_storage_estimates(char *buf, int64_t buf_len, int64_t &pos) const;
   int generate_necessary_rowkey_and_partkey_exprs();
   int generate_necessary_domain_exprs();
   int add_mapping_columns_for_vt(ObIArray<ObRawExpr*> &access_exprs);
@@ -1131,6 +1134,9 @@ protected: // memeber variables
   common::ObSEArray<uint64_t, 5, common::ModulePageAllocator, true> idx_columns_;
   // base columns to scan
   common::ObSEArray<ObRawExpr*, 4, common::ModulePageAllocator, true> access_exprs_;
+  // Access columns required by a runtime side consumer. Project pruning must
+  // retain these even when the relational parent does not consume them.
+  common::ObArray<ObRawExpr *, common::ModulePageAllocator, true> runtime_access_exprs_;
   common::ObSEArray<ObRawExpr*, 4, common::ModulePageAllocator, true> rowkey_exprs_;
   common::ObSEArray<ObRawExpr*, 4, common::ModulePageAllocator, true> part_exprs_;
   common::ObSEArray<ObRawExpr*, 4, common::ModulePageAllocator, true> spatial_exprs_;
@@ -1235,7 +1241,9 @@ protected: // memeber variables
   // end for table scan with domain id
 
   int64_t index_prefix_;
-  bool is_scan_resumable_;
+  // Graph expansion validates endpoint existence with a primary-key lookup
+  // that is independent of the access path selected for this relational scan.
+  bool needs_graph_vertex_lookup_{false};
   // disallow copy and assign
   DISALLOW_COPY_AND_ASSIGN(ObLogTableScan);
 };

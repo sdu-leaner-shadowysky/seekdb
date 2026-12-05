@@ -18,11 +18,13 @@
 
 #ifdef _WIN32
 #include "lib/utility/alloc_assist.h"
+#include <inttypes.h>
 #define memmem ob_memmem
 #endif
 #include "ob_obj_cast.h"
 #include "common/enumset/ob_enum_set_meta.h"
 #include "common/json_type/ob_json_bin.h"
+#include "common/json_type/json_builder.h"
 #include "common/json_type/ob_json_parse.h"  // ObJsonParser, previously hidden behind the exec_ctx include chain(free within lib)
 #include "share/object/ob_obj_cast_util.h"
 #include "share/object/ob_obj_cast_runtime.h"
@@ -34,7 +36,6 @@
 #include "share/geo/ob_geometry_cast.h"
 #include "share/object/ob_decint_scale_util.h"
 
-// from sql_parser_base.h
 #define DEFAULT_STR_LENGTH -1
 
 #define NEED_SCALE_DECIMAL_INT(in_obj, in_scale, res_acc)                                          \
@@ -102,9 +103,7 @@ static int read_real_lob_data(ObObjCastParams &params,
 
 static const int64_t MAX_DOUBLE_STRICT_PRINT_SIZE = 512;
 
-// ObObjType values intentionally match the parser's literal type tags.  Keep
-// the historical user-error text here without introducing a Share -> Query
-// dependency on sql/parser/type_name.c.
+// Keep error names local to avoid a Share -> Query dependency.
 static const char *legacy_cast_error_type_name(const ObObjType type)
 {
   static const char *TYPE_NAMES[] = {
@@ -131,7 +130,7 @@ static const char *legacy_cast_error_type_name(const ObObjType type)
   return type_name;
 }
 
-static ObDateSqlMode get_date_sql_mode(const ObCastMode cast_mode) {
+ObDateSqlMode get_date_sql_mode(const ObCastMode cast_mode) {
   ObDateSqlMode date_sql_mode;
   date_sql_mode.allow_invalid_dates_ =
         CM_IS_EXPLICIT_CAST(cast_mode) ? false : CM_IS_ALLOW_INVALID_DATES(cast_mode);
@@ -198,20 +197,6 @@ static int cast_inconsistent_types(const ObObjType expect_type,
   return OB_ERR_INVALID_TYPE_FOR_OP;
 }
 
-static int cast_extend_types_not_support(const ObObjType expect_type,
-                                         ObObjCastParams &params,
-                                         const ObObj &in,
-                                         ObObj &out,
-                                         const ObCastMode cast_mode)
-{
-  UNUSED(params);
-  UNUSED(out);
-  UNUSED(cast_mode);
-  int ret = OB_SUCCESS;
-  ret = OB_ERR_UNEXPECTED;
-  return ret;
-}
-
 static int cast_inconsistent_types_json(const ObObjType expect_type,
                                             ObObjCastParams &params,
                                             const ObObj &in,
@@ -227,19 +212,6 @@ static int cast_inconsistent_types_json(const ObObjType expect_type,
     LOG_ERROR("inconsistent datatypes", "expected", expect_type, "got", in.get_type());
     ret = OB_ERR_INVALID_TYPE_FOR_OP;
   }
-  return ret;
-}
-
-static int cast_inconsistent_type_json_explicit(const ObObjType expect_type,
-                                            ObObjCastParams &params,
-                                            const ObObj &in,
-                                            ObObj &out,
-                                            const ObCastMode cast_mode)
-{
-  UNUSED(params);
-  UNUSED(out);
-  int ret = OB_ERR_INVALID_TYPE_FOR_OP;
-  LOG_ERROR("inconsistent datatypes", "expected", expect_type, "got", in.get_type());
   return ret;
 }
 
@@ -421,23 +393,6 @@ static int convert_string_collation(const ObString &in,
 }
 
 ////////////////////////////////////////////////////////////////
-
-OB_INLINE int get_cast_ret(const ObCastMode cast_mode,
-                           int ret,
-                           int &warning)
-{
-  //compatibility for old ob
-  if (OB_UNLIKELY(OB_ERR_UNEXPECTED_TZ_TRANSITION == ret)
-      || OB_UNLIKELY(OB_ERR_UNKNOWN_TIME_ZONE == ret)) {
-    ret = OB_INVALID_DATE_VALUE;
-  } else if (OB_SUCCESS != ret &&
-  //OB_ERR_UNEXPECTED != ret &&
-      CM_IS_WARN_ON_FAIL(cast_mode)) {
-    warning = ret;
-    ret = OB_SUCCESS;
-  }
-  return ret;
-}
 
 #define CAST_FAIL(stmt) \
   (OB_UNLIKELY((OB_SUCCESS != (ret = get_cast_ret(cast_mode, (stmt), params.warning_)))))
@@ -713,32 +668,6 @@ int ObHexUtils::hex(const ObString &text, ObCastCtx &cast_ctx, ObObj &result)
     str_result.assign_ptr(buf, pos);
     result.set_varchar(str_result);
     LOG_DEBUG("succ to hex", K(text), "length", text.length(), K(str_result));
-  }
-  return ret;
-}
-
-int ObHexUtils::hex_for_mysql(const uint64_t uint_val, common::ObCastCtx &cast_ctx, common::ObObj &result)
-{
-
-  int ret = OB_SUCCESS;
-  char *buf = NULL;
-  const int32_t MAX_INT64_LEN = 20;
-  if (OB_ISNULL(cast_ctx.allocator_v2_)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (OB_ISNULL(buf = static_cast<char *>(
-              cast_ctx.allocator_v2_->alloc(MAX_INT64_LEN)))) {
-    result.set_null();
-    ret = OB_ALLOCATE_MEMORY_FAILED;
-    LOG_ERROR("alloc memory failed", K(ret));
-  } else {
-    int pos = snprintf(buf, MAX_INT64_LEN, "%lX", uint_val);
-    if (OB_UNLIKELY(pos <= 0) || OB_UNLIKELY(pos >= MAX_INT64_LEN)) {
-      ret = OB_SIZE_OVERFLOW;
-      LOG_ERROR("size is overflow", K(ret), K(uint_val));
-    } else {
-      ObString str_result(pos, buf);
-      result.set_varchar(str_result);
-    }
   }
   return ret;
 }
@@ -1427,10 +1356,8 @@ static int int_json(const ObObjType expect_type, ObObjCastParams &params,
     ret= OB_ERR_UNEXPECTED;
     LOG_ERROR("NULL allocator in json cast function", K(ret), K(in), K(expect_type));
   } else {
-    ObJsonInt j_int(in.get_int());
-    ObIJsonBase *j_base = &j_int;
     ObString raw_bin;
-    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+    if (OB_FAIL(encode_json_integer(*params.allocator_v2_, in.get_int(), raw_bin))) {
     } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
     } else {
       res_length = out.get_val_len();
@@ -1495,8 +1422,10 @@ static int common_build_geometry(ObIAllocator &allocator,
   return ret;
 }
 
-static int int_geometry(const ObObjType expect_type, ObObjCastParams &params,
-                        const ObObj &in, ObObj &out, const ObCastMode cast_mode)
+template <typename ValueGetter>
+static int cast_integer_geometry(
+    const ObObjType expect_type, ObObjCastParams &params, const ObObj &in, ObObj &out,
+    const ObCastMode cast_mode, ValueGetter get_value)
 {
   int ret = OB_SUCCESS;
   ObLength res_length = -1;
@@ -1507,7 +1436,7 @@ static int int_geometry(const ObObjType expect_type, ObObjCastParams &params,
     ObGeometry *geo = NULL;
     ObSrsCacheGuard srs_guard;
     const ObSrsItem *srs = NULL;
-    int64_t in_val = in.get_int();
+    const auto in_val = get_value(in);
     ObFastFormatInt ffi(in_val);
     ObGeoType dst_geo_type = ObGeoCastUtils::get_geo_type_from_cast_mode(cast_mode);
     const char *cast_name = ObGeometryTypeCastUtil::get_cast_name(dst_geo_type);
@@ -1530,6 +1459,13 @@ static int int_geometry(const ObObjType expect_type, ObObjCastParams &params,
   }
   SET_RES_ACCURACY_STRING(expect_type, DEFAULT_PRECISION_FOR_STRING, res_length);
   return ret;
+}
+
+static int int_geometry(const ObObjType expect_type, ObObjCastParams &params,
+                        const ObObj &in, ObObj &out, const ObCastMode cast_mode)
+{
+  return cast_integer_geometry(
+      expect_type, params, in, out, cast_mode, [](const ObObj &obj) { return obj.get_int(); });
 }
 
 ////////////////////////////////////////////////////////////////
@@ -1866,10 +1802,8 @@ static int uint_json(const ObObjType expect_type, ObObjCastParams &params,
     ret= OB_ERR_UNEXPECTED;
     LOG_ERROR("NULL allocator in json cast function", K(ret), K(in), K(expect_type));
   } else {
-    ObJsonUint j_uint(in.get_uint64());
-    ObIJsonBase *j_base = &j_uint;
     ObString raw_bin;
-    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+    if (OB_FAIL(encode_json_unsigned(*params.allocator_v2_, in.get_uint64(), raw_bin))) {
     } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
     } else {
       res_length = out.get_val_len();
@@ -1883,38 +1817,8 @@ static int uint_json(const ObObjType expect_type, ObObjCastParams &params,
 static int uint_geometry(const ObObjType expect_type, ObObjCastParams &params,
                          const ObObj &in, ObObj &out, const ObCastMode cast_mode)
 {
-  int ret = OB_SUCCESS;
-  ObLength res_length = -1;
-  if (OB_ISNULL(params.allocator_v2_)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else {
-    ObIAllocator &temp_allocator = *params.allocator_v2_;
-    ObGeometry *geo = NULL;
-    ObSrsCacheGuard srs_guard;
-    const ObSrsItem *srs = NULL;
-    uint64_t in_val = in.get_uint64();
-    ObFastFormatInt ffi(in_val);
-    ObGeoType dst_geo_type = ObGeoCastUtils::get_geo_type_from_cast_mode(cast_mode);
-    const char *cast_name = ObGeometryTypeCastUtil::get_cast_name(dst_geo_type);
-    ObString str(ffi.length(), ffi.ptr());
-    if (OB_FAIL(common_get_srs_item(params, srs_guard, str, srs, cast_name))) {
-    } else if (OB_FAIL(common_build_geometry(temp_allocator, str, geo, srs, cast_name))) {
-    } else {
-      ObString res_wkb;
-      if (OB_FAIL(ObGeoTypeUtil::to_wkb(temp_allocator, *geo, srs, res_wkb))) {
-      } else if (OB_FAIL(set_geo_res(&params, &out, res_wkb))) {
-      } else {
-        res_length = static_cast<ObLength>(out.get_string_len());
-      }
-    }
-
-    if (OB_FAIL(ret) && CM_IS_COLUMN_CONVERT(cast_mode) && ObGeoType::GEOMETRY == dst_geo_type) { // adapt mysql
-      ret = OB_ERR_CANT_CREATE_GEOMETRY_OBJECT;
-      LOG_USER_ERROR(OB_ERR_CANT_CREATE_GEOMETRY_OBJECT);
-    }
-  }
-  SET_RES_ACCURACY_STRING(expect_type, DEFAULT_PRECISION_FOR_STRING, res_length);
-  return ret;
+  return cast_integer_geometry(
+      expect_type, params, in, out, cast_mode, [](const ObObj &obj) { return obj.get_uint64(); });
 }
 
 ////////////////////////////////////////////////////////////////
@@ -2313,10 +2217,8 @@ static int float_json(const ObObjType expect_type, ObObjCastParams &params,
     ret= OB_ERR_UNEXPECTED;
     LOG_ERROR("NULL allocator in json cast function", K(ret), K(in), K(expect_type));
   } else {
-    ObJsonDouble j_double(in.get_float());
-    ObIJsonBase *j_base = &j_double;
     ObString raw_bin;
-    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+    if (OB_FAIL(encode_json_real(*params.allocator_v2_, in.get_float(), raw_bin))) {
     } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
     } else {
       res_length = out.get_val_len();
@@ -2327,8 +2229,10 @@ static int float_json(const ObObjType expect_type, ObObjCastParams &params,
   return ret;
 }
 
-static int float_geometry(const ObObjType expect_type, ObObjCastParams &params,
-                          const ObObj &in, ObObj &out, const ObCastMode cast_mode)
+template <typename ValueGetter>
+static int cast_floating_geometry(
+    const ObObjType expect_type, ObObjCastParams &params, const ObObj &in, ObObj &out,
+    const ObCastMode cast_mode, const ob_gcvt_arg_type gcvt_type, ValueGetter get_value)
 {
   int ret = OB_SUCCESS;
   ObLength res_length = -1;
@@ -2344,20 +2248,20 @@ static int float_geometry(const ObObjType expect_type, ObObjCastParams &params,
     int64_t length = 0;
     char buf[OB_CAST_TO_VARCHAR_MAX_LENGTH] = {0};
     ObScale scale = in.get_scale();
-    if (in.get_float() == -INFINITY) {
+    if (get_value(in) == -INFINITY) {
       length = strlen("-Inf");
       strncpy(buf, "-Inf", length);
-    } else if (in.get_float() == INFINITY) {
+    } else if (get_value(in) == INFINITY) {
       length = strlen("Inf");
       strncpy(buf, "Inf", length);
-    } else if (isnan(in.get_float())) {
+    } else if (isnan(get_value(in))) {
       length = strlen("Nan");
       strncpy(buf, "Nan", length);
     } else {
       if (0 <= scale) {
-        length = ob_fcvt(in.get_float(), scale, sizeof(buf) - 1, buf, NULL);
+        length = ob_fcvt(get_value(in), scale, sizeof(buf) - 1, buf, NULL);
       } else {
-        length = ob_gcvt_opt(in.get_float(), OB_GCVT_ARG_FLOAT, sizeof(buf) - 1,
+        length = ob_gcvt_opt(get_value(in), gcvt_type, sizeof(buf) - 1,
                              buf, NULL, TRUE);
       }
     }
@@ -2380,6 +2284,13 @@ static int float_geometry(const ObObjType expect_type, ObObjCastParams &params,
   }
   SET_RES_ACCURACY_STRING(expect_type, DEFAULT_PRECISION_FOR_STRING, res_length);
   return ret;
+}
+
+static int float_geometry(const ObObjType expect_type, ObObjCastParams &params,
+                          const ObObj &in, ObObj &out, const ObCastMode cast_mode)
+{
+  return cast_floating_geometry(
+      expect_type, params, in, out, cast_mode, OB_GCVT_ARG_FLOAT, [](const ObObj &obj) { return obj.get_float(); });
 }
 
 ////////////////////////////////////////////////////////////////
@@ -2800,10 +2711,8 @@ static int double_json(const ObObjType expect_type, ObObjCastParams &params,
     ret= OB_ERR_UNEXPECTED;
     LOG_ERROR("NULL allocator in json cast function", K(ret), K(in), K(expect_type));
   } else {
-    ObJsonDouble j_double(in.get_double());
-    ObIJsonBase *j_base = &j_double;
     ObString raw_bin;
-    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+    if (OB_FAIL(encode_json_real(*params.allocator_v2_, in.get_double(), raw_bin))) {
     } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
     } else {
       res_length = out.get_val_len();
@@ -2817,56 +2726,8 @@ static int double_json(const ObObjType expect_type, ObObjCastParams &params,
 static int double_geometry(const ObObjType expect_type, ObObjCastParams &params,
                            const ObObj &in, ObObj &out, const ObCastMode cast_mode)
 {
-  int ret = OB_SUCCESS;
-  ObLength res_length = -1;
-  if (OB_ISNULL(params.allocator_v2_)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else {
-    ObIAllocator &temp_allocator = *params.allocator_v2_;
-    ObGeometry *geo = NULL;
-    ObSrsCacheGuard srs_guard;
-    const ObSrsItem *srs = NULL;
-    ObGeoType dst_geo_type = ObGeoCastUtils::get_geo_type_from_cast_mode(cast_mode);
-    const char *cast_name = ObGeometryTypeCastUtil::get_cast_name(dst_geo_type);
-    int64_t length = 0;
-    char buf[OB_CAST_TO_VARCHAR_MAX_LENGTH] = {0};
-    ObScale scale = in.get_scale();
-    if (in.get_double() == -INFINITY) {
-      length = strlen("-Inf");
-      strncpy(buf, "-Inf", length);
-    } else if (in.get_double() == INFINITY) {
-      length = strlen("Inf");
-      strncpy(buf, "Inf", length);
-    } else if (isnan(in.get_double())) {
-      length = strlen("Nan");
-      strncpy(buf, "Nan", length);
-    } else {
-      if (0 <= scale) {
-        length = ob_fcvt(in.get_double(), scale, sizeof(buf) - 1, buf, NULL);
-      } else {
-        length = ob_gcvt_opt(in.get_double(), OB_GCVT_ARG_DOUBLE,
-                              sizeof(buf) - 1, buf, NULL, TRUE);
-      }
-    }
-    ObString str(sizeof(buf), static_cast<int32_t>(length), buf);
-    if (OB_FAIL(common_get_srs_item(params, srs_guard, str, srs, cast_name))) {
-    } else if (OB_FAIL(common_build_geometry(temp_allocator, str, geo, srs, cast_name))) {
-    } else {
-      ObString res_wkb;
-      if (OB_FAIL(ObGeoTypeUtil::to_wkb(temp_allocator, *geo, srs, res_wkb))) {
-      } else if (OB_FAIL(set_geo_res(&params, &out, res_wkb))) {
-      } else {
-        res_length = static_cast<ObLength>(out.get_string_len());
-      }
-    }
-
-    if (OB_FAIL(ret) && CM_IS_COLUMN_CONVERT(cast_mode) && ObGeoType::GEOMETRY == dst_geo_type) { // adapt mysql
-      ret = OB_ERR_CANT_CREATE_GEOMETRY_OBJECT;
-      LOG_USER_ERROR(OB_ERR_CANT_CREATE_GEOMETRY_OBJECT);
-    }
-  }
-  SET_RES_ACCURACY_STRING(expect_type, DEFAULT_PRECISION_FOR_STRING, res_length);
-  return ret;
+  return cast_floating_geometry(
+      expect_type, params, in, out, cast_mode, OB_GCVT_ARG_DOUBLE, [](const ObObj &obj) { return obj.get_double(); });
 }
 
 ////////////////////////////////////////////////////////////////
@@ -3341,10 +3202,8 @@ static int number_json(const ObObjType expect_type, ObObjCastParams &params,
     LOG_ERROR("NULL allocator in json cast function", K(ret), K(in), K(expect_type));
   } else {
     const number::ObNumber nmb(in.get_number());
-    ObJsonDecimal j_dec(nmb, -1, in.get_scale());
-    ObIJsonBase *j_base = &j_dec;
     ObString raw_bin;
-    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+    if (OB_FAIL(encode_json_decimal(*params.allocator_v2_, nmb, -1, in.get_scale(), raw_bin))) {
     } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
     } else {
       res_length = out.get_val_len();
@@ -4049,10 +3908,8 @@ static int datetime_json(const ObObjType expect_type, ObObjCastParams &params,
       ObJsonNodeType j_type = (ObTimestampType == in.get_type())
                                   ? ObJsonNodeType::J_TIMESTAMP
                                   : ObJsonNodeType::J_DATETIME;
-      ObJsonDatetime j_datetime(j_type, ob_time);
-      ObIJsonBase *j_base = &j_datetime;
       ObString raw_bin;
-      if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+      if (OB_FAIL(encode_json_time(*params.allocator_v2_, j_type, ob_time, raw_bin))) {
       } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
       } else {
         res_length = out.get_val_len();
@@ -4083,10 +3940,8 @@ static int mdatetime_json(const ObObjType expect_type, ObObjCastParams &params,
     ObTime ob_time(DT_TYPE_MYSQL_DATETIME);
     if (OB_FAIL(ObTimeConverter::mdatetime_to_ob_time(in_val, ob_time))) {
     } else {
-      ObJsonDatetime j_datetime(ObJsonNodeType::J_MYSQL_DATETIME, ob_time);
-      ObIJsonBase *j_base = &j_datetime;
       ObString raw_bin;
-      if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+      if (OB_FAIL(encode_json_time(*params.allocator_v2_, ObJsonNodeType::J_MYSQL_DATETIME, ob_time, raw_bin))) {
       } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
       } else {
         res_length = out.get_val_len();
@@ -4696,10 +4551,8 @@ static int date_json(const ObObjType expect_type, ObObjCastParams &params,
     ObTime ob_time(DT_TYPE_DATE);
     if (OB_FAIL(ObTimeConverter::date_to_ob_time(in_val, ob_time))) {
     } else {
-      ObJsonDatetime j_date(ObJsonNodeType::J_DATE, ob_time);
-      ObIJsonBase *j_base = &j_date;
       ObString raw_bin;
-      if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+      if (OB_FAIL(encode_json_time(*params.allocator_v2_, ObJsonNodeType::J_DATE, ob_time, raw_bin))) {
       } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
       } else {
         res_length = out.get_val_len();
@@ -4730,10 +4583,8 @@ static int mdate_json(const ObObjType expect_type, ObObjCastParams &params,
     ObTime ob_time(DT_TYPE_DATE);
     if (OB_FAIL(ObTimeConverter::mdate_to_ob_time(in_val, ob_time))) {
     } else {
-      ObJsonDatetime j_date(ObJsonNodeType::J_MYSQL_DATE, ob_time);
-      ObIJsonBase *j_base = &j_date;
       ObString raw_bin;
-      if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+      if (OB_FAIL(encode_json_time(*params.allocator_v2_, ObJsonNodeType::J_MYSQL_DATE, ob_time, raw_bin))) {
       } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
       } else {
         res_length = out.get_val_len();
@@ -5113,10 +4964,8 @@ static int time_json(const ObObjType expect_type, ObObjCastParams &params,
     ObTime ob_time(DT_TYPE_TIME);
     if (OB_FAIL(ObTimeConverter::time_to_ob_time(in_val, ob_time))) {
     } else {
-      ObJsonDatetime j_time(ObJsonNodeType::J_TIME, ob_time);
-      ObIJsonBase *j_base = &j_time;
       ObString raw_bin;
-      if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+      if (OB_FAIL(encode_json_time(*params.allocator_v2_, ObJsonNodeType::J_TIME, ob_time, raw_bin))) {
       } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
       } else {
         res_length = out.get_val_len();
@@ -5463,10 +5312,8 @@ static int year_json(const ObObjType expect_type, ObObjCastParams &params,
     LOG_ERROR("NULL allocator in json cast function", K(ret), K(in), K(expect_type));
   } else if (OB_FAIL(ObTimeConverter::year_to_int(in.get_year(), full_year))) {
   } else {
-    ObJsonInt j_year(full_year);
-    ObIJsonBase *j_base = &j_year;
     ObString raw_bin;
-    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+    if (OB_FAIL(encode_json_integer(*params.allocator_v2_, full_year, raw_bin))) {
     } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
     } else {
       res_length = out.get_val_len();
@@ -5517,6 +5364,51 @@ static int year_geometry(const ObObjType expect_type, ObObjCastParams &params,
 ////////////////////////////////////////////////////////////
 // String -> XXX
 
+// MySQL parses a decimal integer in [-2^63, 2^64-1] before interpreting its bits
+// as the requested SIGNED or UNSIGNED type.
+static int cast_string_integer_bits(const ObString &str, const ObCastMode cast_mode,
+                                    const ObCollationType cs_type, const bool unsigned_target, uint64_t &bits)
+{
+  int64_t pos = 0;
+  while (pos < str.length() && ObCharset::is_space(CS_TYPE_BINARY, str.ptr()[pos])) {
+    ++pos;
+  }
+  const bool negative = pos < str.length() && '-' == str.ptr()[pos];
+  char *end = nullptr;
+  int err = 0;
+  if (negative) {
+    bits = static_cast<uint64_t>(ObCharset::strntoll(str.ptr(), str.length(), 10, &end, &err));
+  } else {
+    bits = ObCharset::strntoull(str.ptr(), str.length(), 10, &end, &err);
+  }
+
+  int ret = OB_SUCCESS;
+  const bool no_digits = end == str.ptr();
+  if (err != 0 || no_digits || end != str.ptr() + str.length()) {
+    ret = OB_ERR_TRUNCATED_WRONG_VALUE;
+    if (CM_IS_WARN_ON_FAIL(cast_mode)) {
+      constexpr int32_t max_value_bytes = 128;
+      int32_t len = str.length();
+      if (len > max_value_bytes) {
+        int64_t chars = 0;
+        len = static_cast<int32_t>(ObCharset::max_bytes_charpos(cs_type, str.ptr(), len, max_value_bytes, chars));
+      }
+      const ObString type_name("INTEGER");
+      LOG_USER_WARN(OB_ERR_TRUNCATED_WRONG_VALUE, type_name.length(), type_name.ptr(), len, str.ptr());
+    }
+  }
+  if (0 == err && !no_digits && (OB_SUCCESS == ret || CM_IS_WARN_ON_FAIL(cast_mode))) {
+    if (negative && unsigned_target) {
+      log_user_message(USER_WARN, ER_UNKNOWN_ERROR,
+                       "Cast to unsigned converted negative integer to its positive complement");
+    } else if (!negative && !unsigned_target && bits > INT64_MAX) {
+      log_user_message(USER_WARN, ER_UNKNOWN_ERROR,
+                       "Cast to signed converted positive out-of-range integer to its negative complement");
+    }
+  }
+  return ret;
+}
+
 int common_string_unsigned_integer(const ObCastMode &cast_mode,
                                    const ObObjType &in_type,
                                    const ObCollationType &in_cs_type,
@@ -5527,6 +5419,9 @@ int common_string_unsigned_integer(const ObCastMode &cast_mode,
   int ret = OB_SUCCESS;
   if (ObHexStringType == in_type) {
     out_val = hex_to_uint64(in_str);
+  } else if (is_str_integer_cast && CM_IS_EXPLICIT_CAST(cast_mode)
+             && CM_IS_STRING_INTEGER_TRUNC(cast_mode)) {
+    ret = cast_string_integer_bits(in_str, cast_mode, in_cs_type, true, out_val);
   } else {
     int err = 0;
     char *endptr = NULL;
@@ -5575,6 +5470,11 @@ int common_string_integer(const ObCastMode &cast_mode,
     } else {
       out_val = out.get_int();
     }
+  } else if (is_str_integer_cast && CM_IS_EXPLICIT_CAST(cast_mode)
+             && CM_IS_STRING_INTEGER_TRUNC(cast_mode)) {
+    uint64_t bits = 0;
+    ret = cast_string_integer_bits(in_str, cast_mode, in_cs_type, false, bits);
+    out_val = static_cast<int64_t>(bits);
   } else {
     int err = 0;
     char *endptr = NULL;
@@ -6353,26 +6253,6 @@ static int text_##TYPE(const ObExpectType &expect_type, ObObjCastParams &params,
 CAST_TEXT_TO_ENUMSET(enum, ObEnumType);
 CAST_TEXT_TO_ENUMSET(set, ObSetType);
 
-static int string_raw(const ObObjType expect_type, ObObjCastParams &params,
-                      const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-{
-  UNUSED(cast_mode);
-  int ret = OB_SUCCESS;
-  ObLength res_length = -1;
-
-  if (OB_UNLIKELY(ObStringTC != in.get_type_class() && ObTextTC != in.get_type_class())
-      || OB_UNLIKELY(ObRawTC != ob_obj_type_class(expect_type))) {
-     ret = OB_ERR_UNEXPECTED;
-     LOG_ERROR("invalid input type", K(ret), K(in), K(expect_type));
-  } else if (OB_FAIL(ObHexUtils::hextoraw(in, params, out))) {
-  } else {
-    res_length = static_cast<ObLength>(out.get_string_len());
-  }
-  SET_RES_ACCURACY_STRING(expect_type, DEFAULT_PRECISION_FOR_STRING, res_length);
-
-  return ret;
-}
-
 static int string_text(const ObObjType expect_type, ObObjCastParams &params,
                        const ObObj &in, ObObj &out, const ObCastMode cast_mode,
                        const ObLobLocatorV2 *lob_locator)
@@ -6441,22 +6321,21 @@ static int string_json(const ObObjType expect_type, ObObjCastParams &params,
   } else if(OB_UNLIKELY(params.allocator_v2_ == NULL)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
-    ObIJsonBase *j_base = NULL;
     ObString j_text = (need_charset_convert ? tmp_val.get_string() : in.get_string());
-    ObJsonOpaque j_opaque(j_text, in.get_type());
-    ObJsonString j_string(j_text.ptr(), j_text.length());
-    ObJsonNull j_null;
-    ObJsonNode *j_tree = NULL;
-    uint32_t parse_flag = ObJsonParser::JSN_RELAXED_FLAG;
+    enum class ScalarKind { Null, String, Opaque };
+    ScalarKind scalar_kind = ScalarKind::Null;
+    bool has_raw_bin = false;
+    ObString raw_bin;
+    uint32_t parse_flag = ObJsonParser::JSN_DEFAULT_FLAG;
     ObObjType in_type = in.get_type();
     bool is_convert_jstr_type = (in_type == ObTinyTextType
                                  || in_type == ObTextType
                                  || in_type == ObMediumTextType
                                  || in_type == ObLongTextType);
     if (expect_type == ObJsonType && j_text.length() == 0 && cast_mode == 0) { // add column json null
-      j_base = &j_null;
+      scalar_kind = ScalarKind::Null;
     } else if (CS_TYPE_BINARY == in.get_collation_type()) {
-      j_base = &j_opaque;
+      scalar_kind = ScalarKind::Opaque;
     } else if ((CM_IS_SQL_AS_JSON_SCALAR(cast_mode) && ob_is_string_type(in_type))
                 || (CM_IS_IMPLICIT_CAST(cast_mode)
                     && !CM_IS_COLUMN_CONVERT(cast_mode)
@@ -6464,18 +6343,17 @@ static int string_json(const ObObjType expect_type, ObObjCastParams &params,
                     && is_convert_jstr_type)) {
       // consistent with mysql: TINYTEXT, TEXT, MEDIUMTEXT, and LONGTEXT. We want to treat them like strings
       ret = OB_SUCCESS;
-      j_base = &j_string;
+      scalar_kind = ScalarKind::String;
       if ((CM_IS_SQL_AS_JSON_SCALAR(cast_mode) && ob_is_string_type(in_type)) && j_text.compare("null") == 0) {
-        j_base = &j_null;
+        scalar_kind = ScalarKind::Null;
       }
-    } else if (OB_FAIL(ObJsonParser::get_tree(params.allocator_v2_, j_text,
-                                              j_tree, parse_flag,
-                                              params.json_max_depth_))) {
+    } else if (OB_FAIL(ObJsonParser::get_binary(params.allocator_v2_, j_text.ptr(), j_text.length(),
+                                                raw_bin, parse_flag, params.json_max_depth_))) {
       if (CM_IS_IMPLICIT_CAST(cast_mode)
                      && !CM_IS_COLUMN_CONVERT(cast_mode)
                      && is_convert_jstr_type) {
         ret = OB_SUCCESS;
-        j_base = &j_string;
+        scalar_kind = ScalarKind::String;
       } else {
         if (CM_IS_COLUMN_CONVERT(cast_mode)) {
           ret = OB_ERR_INVALID_JSON_TEXT;
@@ -6486,12 +6364,13 @@ static int string_json(const ObObjType expect_type, ObObjCastParams &params,
         }
       }
     } else {
-      j_base = j_tree;
+      has_raw_bin = true;
     }
 
     if (OB_SUCC(ret)) {
-      ObString raw_bin;
-      if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+      if (!has_raw_bin && OB_FAIL((scalar_kind == ScalarKind::Null ? encode_json_null(*params.allocator_v2_, raw_bin)
+          : scalar_kind == ScalarKind::String ? encode_json_text(*params.allocator_v2_, j_text, raw_bin)
+          : encode_json_opaque(*params.allocator_v2_, j_text, static_cast<uint16_t>(in_type), raw_bin)))) {
       } else if (OB_FAIL(set_json_bin_res(&params, &out, raw_bin))) {
       } else {
         res_length = out.get_val_len();
@@ -7051,10 +6930,8 @@ static int bit_json(const ObObjType expect_type, ObObjCastParams &params,
       LOG_ERROR("NULL allocator in json cast function", K(ret), K(in), K(expect_type));
     } else {
       common::ObString j_value(pos, buf);
-      ObJsonOpaque j_opaque(j_value, ObBitType);
-      ObIJsonBase *j_base = &j_opaque;
       ObString raw_bin;
-      if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, params.allocator_v2_))) {
+      if (OB_FAIL(encode_json_opaque(*params.allocator_v2_, j_value, static_cast<uint16_t>(ObBitType), raw_bin))) {
       } else if (OB_FAIL(copy_string(params, expect_type, raw_bin.ptr(), raw_bin.length(), out))) {
       } else if (OB_FAIL(set_json_bin_res(&params, &out, out.get_string()))) {
       } else {
@@ -7164,106 +7041,6 @@ static int enumset_enumset(const ObExpectType &expect_type, ObObjCastParams &par
   }
   return ret;
 }
-
-////////////////////////////////////////////////////////////////
-// enum -> XXX
-/*//Conversion of obj from the same enum column should use this interface, conversion from different enum columns should use enumsetinner_enum
-static int enumset_enum(const ObExpectType &expect_type, ObObjCastParams &params, const ObObj &in, ObObj &out)
-{
-  int ret = OB_SUCCESS;
-  uint64_t value = static_cast<uint64_t>(in.get_enum());
-  ObCastMode cast_mode = params.cast_mode_;
-  const ObIArray<ObString> * type_infos = NULL;
-  if (OB_UNLIKELY(ObEnumType != expect_type.get_type())
-      || OB_UNLIKELY(ObEnumType != in.get_type())
-      || OB_ISNULL(type_infos = expect_type.get_type_infos())) {
-    ret = OB_INVALID_ARGUMENT;
-    LOG_WARN("invalid argument", K(expect_type), K(in), K(ret));
-  } else if (OB_UNLIKELY(value > type_infos->count())){
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("unexpected value", K(in), K(out), K(expect_type), K(ret));
-  } else {
-    SET_RES_ENUM(out);
-  }
-  return ret;
-}
-
-////////////////////////////////////////////////////////////////
-// set -> XXX
-//Conversion of obj from the same set column should use this interface, conversion from different set columns should use enumsetinner_set
-static int enumset_set(const ObExpectType &expect_type, ObObjCastParams &params, const ObObj &in, ObObj &out)
-{
-  int ret = OB_SUCCESS;
-  uint64_t value = static_cast<uint64_t>(in.get_set());
-  ObCastMode cast_mode = params.cast_mode_;
-  const ObIArray<ObString> * type_infos = NULL;
-  if (OB_UNLIKELY(ObSetType != expect_type.get_type())
-      || OB_UNLIKELY(ObSetType != in.get_type())
-      || OB_ISNULL(type_infos = expect_type.get_type_infos())) {
-    ret = OB_INVALID_ARGUMENT;
-    LOG_WARN("invalid argument", K(expect_type), K(in), K(ret));
-  } else {
-    int64_t val_cnt = type_infos->count();
-    if (OB_UNLIKELY(val_cnt > 64 || val_cnt <= 0)) {
-      ret = OB_ERR_UNEXPECTED;
-      LOG_WARN("unexpect val_cnt", K(in), K(out), K(expect_type), K(ret));
-    } else if (OB_UNLIKELY(val_cnt < 64 && value > ((1ULL << val_cnt) - 1))){
-      ret = OB_ERR_UNEXPECTED;
-      LOG_WARN("unexpected value", K(in), K(out), K(expect_type), K(ret));
-    } else {
-      SET_RES_SET(out);
-    }
-  }
-  return ret;
-}
-
-static int enumsetinner_enum(const ObExpectType &expect_type, ObObjCastParams &params, const ObObj &in, ObObj &out)
-{
-  int ret = OB_SUCCESS;
-  if (OB_UNLIKELY(ObEnumSetInnerTC != in.get_type_class())
-      || OB_UNLIKELY(ObEnumType != expect_type.get_type())) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("unexpected type", K(expect_type), K(in), K(ret));
-  } else {
-    ObString inner_str = in.get_string();
-    ObEnumSetInnerValue inner_val;
-    int64_t pos = 0;
-    if (OB_FAIL(inner_val.deserialize(inner_str.ptr(), inner_str.length(), pos))) {
-      LOG_WARN("fail to deserialize", K(inner_str), K(pos), K(in), K(ret));
-    } else {
-      ObObj str_val;
-      str_val.set_varchar(inner_val.string_value_);
-      if (OB_FAIL(string_enum(expect_type, params, str_val, out))) {
-        LOG_WARN("fail to cast string to varchar", K(ret));
-      }
-    }
-  }
-  return ret;
-}
-
-static int enumsetinner_set(const ObExpectType &expect_type, ObObjCastParams &params, const ObObj &in, ObObj &out)
-{
-  int ret = OB_SUCCESS;
-  if (OB_UNLIKELY(ObEnumSetInnerTC != in.get_type_class())
-      || OB_UNLIKELY(ObSetType != expect_type.get_type())) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("unexpected type", K(expect_type), K(in), K(ret));
-  } else {
-    ObString inner_str = in.get_string();
-    ObEnumSetInnerValue inner_val;
-    int64_t pos = 0;
-    if (OB_FAIL(inner_val.deserialize(inner_str.ptr(), inner_str.length(), pos))) {
-      LOG_WARN("fail to deserialize", K(inner_str), K(pos), K(in), K(ret));
-    } else {
-      ObObj str_val;
-      str_val.set_varchar(inner_val.string_value_);
-      if (OB_FAIL(string_set(expect_type, params, str_val, out))) {
-        LOG_WARN("fail to cast string to varchar", K(ret));
-      }
-    }
-  }
-  return ret;
-  }*/
 
 
 ObCastEnumOrSetFunc OB_CAST_ENUM_OR_SET[ObMaxTC][2] =
@@ -7766,102 +7543,6 @@ static int get_string_from_enumset_inner(const ObObj &in, ObObj &out)
   }
   return ret;
 }
-  /* used for case when or in , comment temporary */
-
-  //static int enumset_inner_int(const ObObjType expect_type, ObObjCastParams &params,
-  //                          const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-  //{
-  //  //we regard enum as uint16 when int_value is needed
-  //  int ret = OB_SUCCESS;
-  //  ObObj uint64;
-  //  if (OB_UNLIKELY(ObEnumSetInnerTC != in.get_type_class()
-  //                  || ObIntTC != ob_obj_type_class(expect_type))) {
-  //    ret = OB_ERR_UNEXPECTED;
-  //    LOG_ERROR("invalid input type",
-  //        K(ret), K(in), K(expect_type));
-  //  } else if (OB_FAIL(get_uint64_from_enumset_inner(in, uint64))) {
-//    LOG_WARN("failed to get_uint64_from_enumset_inner", K(in), K(ret));
-//  } else if (OB_FAIL(uint_int(expect_type, params, uint64, out, cast_mode))) {
-//    LOG_WARN("failed to cast uint to int", K(in), K(uint64), K(ret));
-//  } else {/*do nothing*/}
-//  return ret;
-//}
-//
-//static int enumset_inner_uint(const ObObjType expect_type, ObObjCastParams &params,
-//                           const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-//{
-//  //we regard enum as uint16 when int_value is needed
-//  int ret = OB_SUCCESS;
-//  ObObj uint64;
-//  if (OB_UNLIKELY(ObEnumSetInnerTC != in.get_type_class()
-//                  || ObUIntTC != ob_obj_type_class(expect_type))) {
-//    ret = OB_ERR_UNEXPECTED;
-//    LOG_ERROR("invalid input type",
-//        K(ret), K(in), K(expect_type));
-//  } else if (OB_FAIL(get_uint64_from_enumset_inner(in, uint64))) {
-//    LOG_WARN("failed to get_uint64_from_enumset_inner", K(in), K(ret));
-//  } else if (OB_FAIL(uint_uint(expect_type, params, uint64, out, cast_mode))) {
-//    LOG_WARN("failed to cast uint to uint", K(in), K(uint64), K(ret));
-//  } else {/*do nothing*/}
-//  return ret;
-//}
-//
-//static int enumset_inner_float(const ObObjType expect_type, ObObjCastParams &params,
-//                            const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-//{
-//  //we regard enum as uint16 when int_value is needed
-//  int ret = OB_SUCCESS;
-//  ObObj uint64;
-//  if (OB_UNLIKELY(ObEnumSetInnerTC != in.get_type_class()
-//                  || ObFloatTC != ob_obj_type_class(expect_type))) {
-//    ret = OB_ERR_UNEXPECTED;
-//    LOG_ERROR("invalid input type",
-//        K(ret), K(in), K(expect_type));
-//  } else if (OB_FAIL(get_uint64_from_enumset_inner(in, uint64))) {
-//    LOG_WARN("failed to get_uint64_from_enumset_inner", K(in), K(ret));
-//  } else if (OB_FAIL(uint_float(expect_type, params, uint64, out, cast_mode))) {
-//    LOG_WARN("failed to cast uint to float", K(in), K(uint64), K(ret));
-//  } else {/*do nothing*/}
-//  return ret;
-//}
-//
-//static int enumset_inner_double(const ObObjType expect_type, ObObjCastParams &params,
-//                             const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-//{
-//  //we regard enum as uint16 when int_value is needed
-//  int ret = OB_SUCCESS;
-//  ObObj uint64;
-//  if (OB_UNLIKELY(ObEnumSetInnerTC != in.get_type_class()
-//                  || ObDoubleTC != ob_obj_type_class(expect_type))) {
-//    ret = OB_ERR_UNEXPECTED;
-//    LOG_ERROR("invalid input type",
-//        K(ret), K(in), K(expect_type));
-//  } else if (OB_FAIL(get_uint64_from_enumset_inner(in, uint64))) {
-//    LOG_WARN("failed to get_uint64_from_enumset_inner", K(in), K(ret));
-//  } else if (OB_FAIL(uint_double(expect_type, params, uint64, out, cast_mode))) {
-//    LOG_WARN("failed to cast uint to double", K(in), K(uint64), K(ret));
-//  } else {/*do nothing*/}
-//  return ret;
-//}
-//
-//static int enumset_inner_number(const ObObjType expect_type, ObObjCastParams &params,
-//                             const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-//{
-//  //we regard enum as uint16 when int_value is needed
-//  int ret = OB_SUCCESS;
-//  ObObj uint64;
-//  if (OB_UNLIKELY(ObEnumSetInnerTC != in.get_type_class()
-//                  || ObNumberTC != ob_obj_type_class(expect_type))) {
-//    ret = OB_ERR_UNEXPECTED;
-//    LOG_ERROR("invalid input type", K(in), K(expect_type), K(ret));
-//  } else if (OB_FAIL(get_uint64_from_enumset_inner(in, uint64))) {
-//    LOG_WARN("failed to get_uint64_from_enumset_inner", K(in), K(ret));
-//  } else if (OB_FAIL(uint_number(expect_type, params, uint64, out, cast_mode))) {
-//    LOG_WARN("failed to cast uint to number", K(in), K(uint64), K(ret));
-//  } else {/*do nothing*/}
-//  return ret;
-//}
-
 static int enumset_inner_int(const ObObjType expect_type, ObObjCastParams &params,
                              const ObObj &in, ObObj &out, const ObCastMode cast_mode)
 {
@@ -9051,26 +8732,6 @@ static int geometry_geometry(const ObObjType expect_type, ObObjCastParams &param
   return ret;
 }
 
-////////////////////////////////////////////////////////////
-// XXX -> UDT
-static int cast_to_udt_not_support(const ObObjType expect_type, ObObjCastParams &params,
-                                   const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-{
-  int ret = OB_SUCCESS;
-  ret = OB_ERR_UNEXPECTED;
-  LOG_WARN_RET(ret, "not expected obj type convert", K(expect_type), K(in), K(out), K(cast_mode));
-  return ret;
-}
-
-
-static int sql_udt_pl_extend(const ObObjType expect_type, ObObjCastParams &params,
-                             const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-{
-  int ret = OB_SUCCESS;
-  ret = OB_NOT_SUPPORTED;
-  return ret;
-}
-
 static int pl_extend_sql_udt(const ObObjType expect_type, ObObjCastParams &params,
                              const ObObj &in, ObObj &out, const ObCastMode cast_mode)
 {
@@ -9095,40 +8756,6 @@ int ob_objcast_string_collection(
   } else if (OB_FAIL(params.runtime_->cast_collection(
                  params, in, out, cast_mode))) {
   }
-  return ret;
-}
-
-static int pl_extend_geometry(const ObObjType expect_type, ObObjCastParams &params,
-                              const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-{
-  int ret = OB_SUCCESS;
-  ret = OB_NOT_SUPPORTED;
-  return ret;
-}
-
-static int geometry_pl_extend(const ObObjType expect_type, ObObjCastParams &params,
-                             const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-{
-  int ret = OB_SUCCESS;
-  ret = OB_NOT_SUPPORTED;
-  return ret;
-}
-
-static int pl_extend_string(const ObObjType expect_type, ObObjCastParams &params,
-                            const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-{
-  int ret = OB_SUCCESS;
-  ret = OB_NOT_SUPPORTED;
-  return ret;
-}
-////////////////////////////////////////////////////////////
-// UDT -> XXX
-static int cast_udt_to_other_not_support(const ObObjType expect_type, ObObjCastParams &params,
-                                         const ObObj &in, ObObj &out, const ObCastMode cast_mode)
-{
-  int ret = OB_SUCCESS;
-  ret = OB_ERR_UNEXPECTED;
-  LOG_WARN_RET(ret, "not expected obj type convert", K(expect_type), K(in), K(out), K(cast_mode));
   return ret;
 }
 
@@ -10083,938 +9710,13 @@ static int geometry_decimalint(const ObObjType expected_type, ObObjCastParams &p
   return ret;
 }
 
-ObObjCastFunc OB_OBJ_CAST[ObMaxTC][ObMaxTC] =
-{
-  {
-    /*null -> XXX*/
-    cast_identity,/*null*/
-    cast_identity,/*int*/
-    cast_identity,/*uint*/
-    cast_identity,/*float*/
-    cast_identity,/*double*/
-    cast_identity,/*number*/
-    cast_identity,/*datetime*/
-    cast_identity,/*date*/
-    cast_identity,/*time*/
-    cast_identity,/*year*/
-    cast_identity,/*string*/
-    cast_identity,/*extend*/
-    cast_identity,/*unknown*/
-    cast_identity,/*text*/
-    cast_identity,/*bit*/
-    cast_identity,/*enumset*/
-    cast_identity,/*enumsetInner*/
-    cast_identity,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_identity,/*lob*/
-    cast_identity,/*json*/
-    cast_identity,/*geometry*/
-    cast_not_expected,/*udt, mysql mode does not have udt*/
-    cast_identity,/*decimalint*/
-    cast_identity,/*collection*/
-    cast_identity,/*mysql date*/
-    cast_identity,/*mysql datetime*/
-  },
-  {
-    /*int -> XXX*/
-    cast_not_support,/*null*/
-    int_int,/*int*/
-    int_uint,/*uint*/
-    int_float,/*float*/
-    int_double,/*double*/
-    int_number,/*number*/
-    int_datetime,/*datetime*/
-    int_date,/*date*/
-    int_time,/*time*/
-    int_year,/*year*/
-    int_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    int_text,/*text*/
-    int_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    int_json,/*json*/
-    int_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    int_decimalint,/*decimal int*/
-    cast_not_support,/*collection*/
-    int_mdate,/*mysql date*/
-    int_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*uint -> XXX*/
-    cast_not_support,/*null*/
-    uint_int,/*int*/
-    uint_uint,/*uint*/
-    uint_float,/*float*/
-    uint_double,/*double*/
-    uint_number,/*number*/
-    uint_datetime,/*datetime*/
-    uint_date,/*date*/
-    uint_time,/*time*/
-    uint_year,/*year*/
-    uint_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    uint_text,/*text*/
-    uint_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    uint_json,/*json*/
-    uint_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    uint_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    uint_mdate,/*mysql date*/
-    uint_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*float -> XXX*/
-    cast_not_support,/*null*/
-    float_int,/*int*/
-    float_uint,/*uint*/
-    float_float,/*float*/
-    float_double,/*double*/
-    float_number,/*number*/
-    float_datetime,/*datetime*/
-    float_date,/*date*/
-    float_time,/*time*/
-    cast_not_support,/*year*/
-    float_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    float_text,/*text*/
-    float_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    float_json,/*json*/
-    float_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    float_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    float_mdate,/*mysql date*/
-    float_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*double -> XXX*/
-    cast_not_support,/*null*/
-    double_int,/*int*/
-    double_uint,/*uint*/
-    double_float,/*float*/
-    double_double,/*double*/
-    double_number,/*number*/
-    double_datetime,/*datetime*/
-    double_date,/*date*/
-    double_time,/*time*/
-    double_year,/*year*/
-    double_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    double_text,/*text*/
-    double_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    double_json,/*json*/
-    double_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    double_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    double_mdate,/*mysql date*/
-    double_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*number -> XXX*/
-    cast_not_support,/*null*/
-    number_int,/*int*/
-    number_uint,/*uint*/
-    number_float,/*float*/
-    number_double,/*double*/
-    number_number,/*number*/
-    number_datetime,/*datetime*/
-    number_date,/*date*/
-    number_time,/*time*/
-    number_year,/*year*/
-    number_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    number_text,/*text*/
-    number_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    number_json,/*lob*/
-    number_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    number_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    number_mdate,/*mysql date*/
-    number_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*datetime -> XXX*/
-    cast_not_support,/*null*/
-    datetime_int,/*int*/
-    datetime_uint,/*uint*/
-    datetime_float,/*float*/
-    datetime_double,/*double*/
-    datetime_number,/*number*/
-    datetime_datetime,/*datetime*/
-    datetime_date,/*date*/
-    datetime_time,/*time*/
-    datetime_year,/*year*/
-    datetime_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    datetime_text,/*text*/
-    datetime_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    datetime_json,/*json*/
-    datetime_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    datetime_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    datetime_mdate,/*mysql date*/
-    datetime_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*date -> XXX*/
-    cast_not_support,/*null*/
-    date_int,/*int*/
-    date_uint,/*uint*/
-    date_float,/*float*/
-    date_double,/*double*/
-    date_number,/*number*/
-    date_datetime,/*datetime*/
-    cast_identity,/*date*/
-    date_time,/*time*/
-    date_year,/*year*/
-    date_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    date_text,/*text*/
-    date_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    date_json,/*json*/
-    date_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    date_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    date_mdate,/*mysql date*/
-    date_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*time -> XXX*/
-    cast_not_support,/*null*/
-    time_int,/*int*/
-    time_uint,/*uint*/
-    time_float,/*float*/
-    time_double,/*double*/
-    time_number,/*number*/
-    time_datetime,/*datetime*/
-    time_date,/*date*/
-    cast_identity,/*time*/
-    time_year,/*year*/
-    time_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    time_text,/*text*/
-    time_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    time_json,/*json*/
-    time_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    time_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    time_mdate,/*mysql date*/
-    time_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*year -> XXX*/
-    cast_not_support,/*null*/
-    year_int,/*int*/
-    year_uint,/*uint*/
-    year_float,/*float*/
-    year_double,/*double*/
-    year_number,/*number*/
-    year_datetime,/*datetime*/
-    year_date,/*date*/
-    year_time,/*time*/
-    cast_identity,/*year*/
-    year_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    year_text,/*text*/
-    year_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    year_json,/*json*/
-    year_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    year_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    year_mdate,/*mysql date*/
-    year_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*string -> XXX*/
-    cast_not_support,/*null*/
-    string_int,/*int*/
-    string_uint,/*uint*/
-    string_float,/*float*/
-    string_double,/*double*/
-    string_number,/*number*/
-    string_datetime,/*datetime*/
-    string_date,/*date*/
-    string_time,/*time*/
-    string_year,/*year*/
-    string_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    string_text,/*text*/
-    string_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    string_json,/*json*/
-    string_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    string_decimalint,/*decimalint*/
-    ob_objcast_string_collection,/*collection*/
-    string_mdate,/*mysql date*/
-    string_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*extend -> XXX*/
-    cast_not_support,/*null*/
-    cast_not_support,/*int*/
-    cast_not_support,/*uint*/
-    cast_not_support,/*float*/
-    cast_not_support,/*double*/
-    cast_not_support,/*number*/
-    cast_not_support,/*datetime*/
-    cast_not_support,/*date*/
-    cast_not_support,/*time*/
-    cast_not_support,/*year*/
-    cast_not_support,/*string*/
-    cast_identity,/*extend*/
-    cast_not_support,/*unknown*/
-    cast_not_support,/*text*/
-    cast_not_support,/*bit*/
-    cast_not_support,/*enumset*/
-    cast_not_support,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_support,/*lob*/
-    cast_not_support,/*json*/
-    cast_not_support,/*geometry*/
-    pl_extend_sql_udt,/*udt*/
-    cast_not_support,/*decimalint*/
-    cast_not_support,/*collection*/
-    cast_not_support,/*mysql date*/
-    cast_not_support,/*mysql datetime*/
-  },
-  {
-    /*unknown -> XXX*/
-    unknown_other,/*null*/
-    unknown_other,/*int*/
-    unknown_other,/*uint*/
-    unknown_other,/*float*/
-    unknown_other,/*double*/
-    unknown_other,/*number*/
-    unknown_other,/*datetime*/
-    unknown_other,/*date*/
-    unknown_other,/*time*/
-    unknown_other,/*year*/
-    unknown_other,/*string*/
-    unknown_other,/*extend*/
-    cast_identity,/*unknown*/
-    cast_not_support,/*text*/
-    unknown_other,/*bit*/
-    unknown_other,/*enumset*/
-    unknown_other,/*enumsetInner*/
-    unknown_other,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_support,/*lob*/
-    cast_not_support,/*json*/
-    cast_not_support,/*geometry*/
-    cast_not_expected,/*udt*/
-    unknown_other,/*decimalint*/
-    cast_not_support,/*collection*/
-    unknown_other,/*mysql date*/
-    unknown_other,/*mysql datetime*/
-  },
-  {
-    /*text -> XXX*/
-    cast_not_support,/*null*/
-    text_int,/*int*/
-    text_uint,/*uint*/
-    text_float,/*float*/
-    text_double,/*double*/
-    text_number,/*number*/
-    text_datetime,/*datetime*/
-    text_date,/*date*/
-    text_time,/*time*/
-    text_year,/*year*/
-    text_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    text_text,/*text*/
-    text_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    text_json,/*json*/
-    string_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    text_decimalint,/*decimalint*/
-    ob_objcast_string_collection,/*collection*/
-    text_mdate,/*mysql date*/
-    text_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*bit -> XXX*/
-    cast_not_support,/*null*/
-    bit_int,/*int*/
-    bit_uint,/*uint*/
-    bit_float,/*float*/
-    bit_double,/*double*/
-    bit_number,/*number*/
-    bit_datetime,/*datetime*/
-    bit_date,/*date*/
-    bit_time,/*time*/
-    bit_year,/*year*/
-    bit_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    bit_text,/*text*/
-    bit_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    bit_json,/*lob*/
-    bit_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    bit_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    bit_mdate,/*mysql date*/
-    bit_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*enum -> XXX*/
-    cast_not_support,/*null*/
-    enumset_int,/*int*/
-    enumset_uint,/*uint*/
-    enumset_float,/*float*/
-    enumset_double,/*double*/
-    enumset_number,/*number*/
-    enumset_datetime,/*datetime*/
-    enumset_date,/*date*/
-    enumset_time,/*time*/
-    enumset_year,/*year*/
-    enumset_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    enumset_text,/*text*/
-    enumset_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    enumset_json,/*json*/
-    cast_not_support,/*geometry*/
-    cast_not_expected,/*udt*/
-    enumset_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    enumset_mdate,/*mysql date*/
-    enumset_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*enumset_inner -> XXX*/
-    cast_not_support,/*null*/
-    enumset_inner_int,/*int*/
-    enumset_inner_uint,/*uint*/
-    enumset_inner_float,/*float*/
-    enumset_inner_double,/*double*/
-    enumset_inner_number,/*number*/
-    enumset_inner_datetime,/*datetime*/
-    enumset_inner_date,/*date*/
-    enumset_inner_time,/*time*/
-    enumset_inner_year,/*year*/
-    enumset_inner_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    cast_not_support,/*text*/
-    enumset_inner_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_support,/*lob*/
-    cast_not_support,/*json*/
-    cast_not_support,/*geometry*/
-    cast_not_expected,/*udt*/
-    enumset_inner_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    enumset_inner_mdate,/*mysql date*/
-    enumset_inner_datetime,/*mysql datetime*/
-  },
-  {
-    /*otimestamp -> XXX*/
-    cast_not_expected,/*null*/
-    cast_not_expected,/*int*/
-    cast_not_expected,/*uint*/
-    cast_not_expected,/*float*/
-    cast_not_expected,/*double*/
-    cast_not_expected,/*number*/
-    cast_not_expected,/*datetime*/
-    cast_not_expected,/*date*/
-    cast_not_expected,/*time*/
-    cast_not_expected,/*year*/
-    cast_not_expected,/*string*/
-    cast_not_expected,/*extend*/
-    cast_not_expected,/*unknown*/
-    cast_not_expected,/*text*/
-    cast_not_expected,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    cast_not_expected,/*json*/
-    cast_not_expected,/*geometry*/
-    cast_not_expected,/*udt*/
-    cast_not_expected,/*decimalint*/
-    cast_not_expected,/*collection*/
-    cast_not_expected,/*mysql date*/
-    cast_not_expected,/*mysql datetime*/
-  },
-  {
-    /*raw -> XXX*/
-    cast_not_expected,/*null*/
-    cast_not_expected,/*int*/
-    cast_not_expected,/*uint*/
-    cast_not_expected,/*float*/
-    cast_not_expected,/*double*/
-    cast_not_expected,/*number*/
-    cast_not_expected,/*datetime*/
-    cast_not_expected,/*date*/
-    cast_not_expected,/*time*/
-    cast_not_expected,/*year*/
-    cast_not_expected,/*string*/
-    cast_not_expected,/*extend*/
-    cast_not_expected,/*unknown*/
-    cast_not_expected,/*text*/
-    cast_not_expected,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_not_expected,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    cast_not_expected,/*json*/
-    cast_not_expected,/*geometry*/
-    cast_not_expected,/*udt*/
-    cast_not_expected,/*decimalint*/
-    cast_not_expected,/*collection*/
-    cast_not_expected,/*mysql date*/
-    cast_not_expected,/*mysql datetime*/
-  },
-  {
-    /*interval -> XXX*/
-    cast_not_expected,/*null*/
-    cast_not_expected,/*int*/
-    cast_not_expected,/*uint*/
-    cast_not_expected,/*float*/
-    cast_not_expected,/*double*/
-    cast_not_expected,/*number*/
-    cast_not_expected,/*datetime*/
-    cast_not_expected,/*date*/
-    cast_not_expected,/*time*/
-    cast_not_expected,/*year*/
-    cast_not_expected,/*string*/
-    cast_not_expected,/*extend*/
-    cast_not_expected,/*unknown*/
-    cast_not_expected,/*text*/
-    cast_not_expected,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_not_expected,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    cast_not_expected,/*json*/
-    cast_not_expected,/*geometry*/
-    cast_not_expected,/*udt*/
-    cast_not_expected,/*decimalint*/
-    cast_not_expected,/*collection*/
-    cast_not_expected,/*mysql date*/
-    cast_not_expected,/*mysql datetime*/
-  },
-  {
-    /*rowid -> XXX*/
-    cast_not_expected,/*null*/
-    cast_not_expected,/*int*/
-    cast_not_expected,/*uint*/
-    cast_not_expected,/*float*/
-    cast_not_expected,/*double*/
-    cast_not_expected,/*number*/
-    cast_not_expected,/*datetime*/
-    cast_not_expected,/*date*/
-    cast_not_expected,/*time*/
-    cast_not_expected,/*year*/
-    cast_not_expected,/*string*/
-    cast_not_expected,/*extend*/
-    cast_not_expected,/*unknown*/
-    cast_not_expected,/*text*/
-    cast_not_expected,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_not_expected,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    cast_not_expected,/*json*/
-    cast_not_expected,/*geometry*/
-    cast_not_expected,/*udt*/
-    cast_not_expected,/*decimalint*/
-    cast_not_expected,/*collection*/
-    cast_not_expected,/*mysql date*/
-    cast_not_expected,/*mysql datetime*/
-  },
-  {
-    /*lob -> XXX*/
-    cast_not_support,/*null*/
-    cast_not_support,/*int*/
-    cast_not_support,/*uint*/
-    cast_not_support,/*float*/
-    cast_not_support,/*double*/
-    cast_not_support,/*number*/
-    cast_not_support,/*datetime*/
-    cast_not_support,/*date*/
-    cast_not_support,/*time*/
-    cast_not_support,/*year*/
-    cast_not_support,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    cast_not_support,/*text*/
-    cast_not_support,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    cast_not_expected,/*json*/
-    cast_not_support,/*geometry*/
-    cast_not_expected,/*udt*/
-    cast_not_support,/*decimalint*/
-    cast_not_support,/*collection*/
-    cast_not_support,/*mysql date*/
-    cast_not_support,/*mysql datetime*/
-  },
-  {
-    /*json -> XXX*/
-    cast_not_support,/*null*/
-    json_int,/*int*/
-    json_uint,/*uint*/
-    json_float,/*float*/
-    json_double,/*double*/
-    json_number,/*number*/
-    json_datetime,/*datetime*/
-    json_date,/*date*/
-    json_time,/*time*/
-    json_year,/*year*/
-    json_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    json_string,/*text*/
-    json_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    json_json,/*json*/
-    json_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    json_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    json_mdate,/*mysql date*/
-    json_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*geometry -> XXX*/
-    cast_not_support,/*null*/
-    geometry_int,/*int*/
-    geometry_uint,/*uint*/
-    geometry_float,/*float*/
-    geometry_double,/*double*/
-    geometry_number,/*number*/
-    geometry_datetime,/*datetime*/
-    geometry_date,/*date*/
-    geometry_time,/*time*/
-    geometry_year,/*year*/
-    geometry_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    geometry_string,/*text*/
-    geometry_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    geometry_json,/*json*/
-    geometry_geometry,/*geometry*/
-    cast_not_expected,/*udt*/
-    geometry_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    geometry_mdate,/*mysql date*/
-    geometry_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*udt -> XXX*/
-    cast_not_expected,/*null*/
-    cast_not_expected,/*int*/
-    cast_not_expected,/*uint*/
-    cast_not_expected,/*float*/
-    cast_not_expected,/*double*/
-    cast_not_expected,/*number*/
-    cast_not_expected,/*datetime*/
-    cast_not_expected,/*date*/
-    cast_not_expected,/*time*/
-    cast_not_expected,/*year*/
-    cast_not_expected,/*string*/
-    cast_not_expected,/*extend*/
-    cast_not_expected,/*unknown*/
-    cast_not_expected,/*text*/
-    cast_not_expected,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_not_expected,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    cast_not_expected,/*json*/
-    cast_not_expected,/*geometry*/
-    cast_not_expected,/*udt*/
-    cast_not_expected,/*decimalint*/
-    cast_not_expected,/*collection*/
-    cast_not_expected,/*mysql date*/
-    cast_not_expected,/*mysql datetime*/
-  },
-  {
-    /*decimalint-> XXX*/
-    cast_not_support,/*null*/
-    decimalint_int,/*int*/
-    decimalint_uint,/*uint*/
-    decimalint_float,/*float*/
-    decimalint_double,/*double*/
-    decimalint_number,/*number*/
-    decimalint_datetime,/*datetime*/
-    decimalint_date,/*date*/
-    decimalint_time,/*time*/
-    decimalint_year,/*year*/
-    decimalint_string,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    decimalint_text,/*text*/
-    decimalint_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    decimalint_json,/*json*/
-    decimalint_geometry,/*geometry*/
-    cast_not_expected, /*udt*/
-    decimalint_decimalint,/*decimalint*/
-    cast_not_support,/*collection*/
-    decimalint_mdate,/*mysql date*/
-    decimalint_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*collection-> xxx*/
-    cast_not_support,/*null*/
-    cast_not_support,/*int*/
-    cast_not_support,/*uint*/
-    cast_not_support,/*float*/
-    cast_not_support,/*double*/
-    cast_not_support,/*number*/
-    cast_not_support,/*datetime*/
-    cast_not_support,/*date*/
-    cast_not_support,/*time*/
-    cast_not_support,/*year*/
-    cast_not_support,/*string*/
-    cast_not_support,/*extend*/
-    cast_not_support,/*unknown*/
-    cast_not_support,/*text*/
-    cast_not_support,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_support,/*otimestamp*/
-    cast_not_support,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    cast_not_support,/*json*/
-    cast_not_support,/*geometry*/
-    cast_not_expected, /*udt*/
-    cast_not_support,/*decimalint*/
-    cast_not_expected,/*collection*/
-    cast_not_support,/*mysql date*/
-    cast_not_support,/*mysql datetime*/
-  },
-  {
-    /*mysql date-> xxx*/
-    cast_not_expected,/*null*/
-    mdate_int,/*int*/
-    mdate_uint,/*uint*/
-    mdate_float,/*float*/
-    mdate_double,/*double*/
-    mdate_number,/*number*/
-    mdate_datetime,/*datetime*/
-    mdate_date,/*date*/
-    mdate_time,/*time*/
-    mdate_year,/*year*/
-    mdate_string,/*string*/
-    cast_not_expected,/*extend*/
-    cast_not_expected,/*unknown*/
-    mdate_text,/*text*/
-    mdate_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    mdate_json,/*json*/
-    mdate_geometry,/*geometry*/
-    cast_not_expected, /*udt*/
-    mdate_decimalint,/*decimalint*/
-    cast_not_expected,/*collection*/
-    cast_identity,/*mysql date*/
-    mdate_mdatetime,/*mysql datetime*/
-  },
-  {
-    /*mysql datetime-> xxx*/
-    cast_not_expected,/*null*/
-    mdatetime_int,/*int*/
-    mdatetime_uint,/*uint*/
-    mdatetime_float,/*float*/
-    mdatetime_double,/*double*/
-    mdatetime_number,/*number*/
-    mdatetime_datetime,/*datetime*/
-    mdatetime_date,/*date*/
-    mdatetime_time,/*time*/
-    mdatetime_year,/*year*/
-    mdatetime_string,/*string*/
-    cast_not_expected,/*extend*/
-    cast_not_expected,/*unknown*/
-    mdatetime_text,/*text*/
-    mdatetime_bit,/*bit*/
-    cast_not_expected,/*enumset*/
-    cast_not_expected,/*enumset_inner*/
-    cast_not_expected,/*otimestamp*/
-    cast_inconsistent_types,/*raw*/
-    cast_not_expected,/*interval*/
-    cast_not_expected,/*rowid*/
-    cast_not_expected,/*lob*/
-    mdatetime_json,/*json*/
-    mdatetime_geometry,/*geometry*/
-    cast_not_expected, /*udt*/
-    mdatetime_decimalint,/*decimalint*/
-    cast_not_expected,/*collection*/
-    mdatetime_mdate,/*mysql date*/
-    cast_identity,/*mysql datetime*/
-  },
-
-};
+#define OB_CAST_ROUTE_TABLE ObObjCastFunc OB_OBJ_CAST[ObMaxTC][ObMaxTC]
+#define OB_CAST_ROUTE_SAME(cast) cast,
+#define OB_CAST_ROUTE_OVERRIDE(object_cast, datum_cast) object_cast,
+#include "share/object/ob_cast_routes.inc"
+#undef OB_CAST_ROUTE_OVERRIDE
+#undef OB_CAST_ROUTE_SAME
+#undef OB_CAST_ROUTE_TABLE
 
 ////////////////////////////////////////////////////////////////
 bool cast_supported(const ObObjType orig_type, const ObCollationType orig_cs_type,
@@ -12000,10 +10702,8 @@ int ObObjCaster::bool_to_json(const ObObjType expect_type,
   } else {
     int64_t in_val = in_obj.get_int();
     bool bool_val = (in_obj.get_int() == 1) ? true : false;
-    ObJsonBoolean j_bool(bool_val);
-    ObIJsonBase *j_base = &j_bool;
     ObString raw_bin;
-    if (OB_FAIL(share::ObJsonWrapper::get_raw_binary(j_base, raw_bin, cast_ctx.allocator_v2_))) {
+    if (OB_FAIL(encode_json_boolean(*cast_ctx.allocator_v2_, bool_val, raw_bin))) {
     } else if (OB_FAIL(set_json_bin_res(&cast_ctx, &buf_obj, raw_bin))) {
     } else {
       res_length = static_cast<ObLength>(buf_obj.get_string().length());

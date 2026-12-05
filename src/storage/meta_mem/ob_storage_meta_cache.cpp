@@ -17,7 +17,7 @@
 #define USING_LOG_PREFIX STORAGE
 
 
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_storage_meta_cache.h"
 #include "share/rc/ob_server_runtime.h"
 #include "storage/blocksstable/ob_storage_cache_suite.h"
@@ -157,13 +157,10 @@ int ObStorageMetaValue::deep_copy(char *buf, const int64_t buf_len, ObIKVCacheVa
 
 int ObStorageMetaValue::get_sstable(const blocksstable::ObSSTable *&sstable) const
 {
-  int ret = OB_SUCCESS;
-  if (OB_ISNULL(obj_)) {
-    ret = OB_NOT_INIT;
-  } else if (OB_UNLIKELY(MetaType::SSTABLE != type_)) {
-    ret = OB_STATE_NOT_MATCH;
-  } else {
-    sstable = static_cast<blocksstable::ObSSTable *>(obj_);
+  blocksstable::ObSSTable *value = nullptr;
+  const int ret = get_sstable(value);
+  if (OB_SUCCESS == ret) {
+    sstable = value;
   }
   return ret;
 }
@@ -195,6 +192,7 @@ int ObStorageMetaValue::get_table_store(const ObTabletTableStore *&store) const
 }
 
 int ObStorageMetaValue::process_sstable(
+    storage_io::BlockOwner &block_file,
     ObStorageMetaValueHandle &handle,
     const ObStorageMetaKey &key,
     const char *buf,
@@ -205,6 +203,7 @@ int ObStorageMetaValue::process_sstable(
   int ret = OB_SUCCESS;
   ObArenaAllocator allocator(common::ObMemAttr("ProSStable"));
   blocksstable::ObSSTable sstable;
+  sstable.bind_block_file(block_file);
   ObIStorageMetaObj *tiny_meta = nullptr;
   char *tmp_buf = nullptr;
   int64_t pos = 0;
@@ -228,6 +227,7 @@ int ObStorageMetaValue::process_sstable(
 }
 
 int ObStorageMetaValue::process_table_store(
+    storage_io::BlockOwner &,
     ObStorageMetaValueHandle &handle,
     const ObStorageMetaKey &key,
     const char *buf,
@@ -397,6 +397,7 @@ void ObStorageMetaCache::destory()
 }
 
 ObStorageMetaCache::ObStorageMetaIOCallback::ObStorageMetaIOCallback(
+    storage_io::BlockOwner &block_file,
     common::ObIAllocator *io_allocator,
     const ObStorageMetaValue::MetaType type,
     const ObStorageMetaKey &key,
@@ -404,13 +405,13 @@ ObStorageMetaCache::ObStorageMetaIOCallback::ObStorageMetaIOCallback(
     const ObTablet *tablet,
     common::ObSafeArenaAllocator *arena_allocator)
   : ObObjectIOCallback(io_allocator, key.get_meta_addr(), common::ObIOCallbackType::STORAGE_META_CALLBACK),
+    block_file_(block_file),
     meta_type_(type),
     key_(key),
     handle_(handle),
     tablet_(tablet),
     arena_allocator_(arena_allocator)
 {
-  static_assert(sizeof(*this) <= CALLBACK_BUF_SIZE, "IOCallback buf size not enough");
 }
 
 ObStorageMetaCache::ObStorageMetaIOCallback::~ObStorageMetaIOCallback()
@@ -429,18 +430,14 @@ int ObStorageMetaCache::ObStorageMetaIOCallback::do_process(const char *buf, con
   } else if (OB_UNLIKELY(buf_len <= 0 || buf == nullptr)) {
     ret = OB_INVALID_DATA;
   } else if (OB_UNLIKELY(nullptr != arena_allocator_)) { // bypass cache processor
-    if (OB_FAIL(ObStorageMetaValue::bypass_processor[meta_type_](meta_type_, *arena_allocator_,
+    if (OB_FAIL(ObStorageMetaValue::bypass_processor[meta_type_](block_file_, meta_type_, *arena_allocator_,
         handle_, buf, buf_len))) {
     }
-  } else if (OB_FAIL(ObStorageMetaValue::processor[meta_type_](handle_, key_, buf, buf_len, tablet_))) {
+  } else if (OB_FAIL(ObStorageMetaValue::processor[meta_type_](block_file_, handle_, key_, buf, buf_len, tablet_))) {
   }
   return ret;
 }
 
-int64_t ObStorageMetaCache::ObStorageMetaIOCallback::size() const
-{
-  return sizeof(*this);
-}
 
 
 bool ObStorageMetaCache::ObStorageMetaIOCallback::is_valid() const
@@ -449,6 +446,7 @@ bool ObStorageMetaCache::ObStorageMetaIOCallback::is_valid() const
 }
 
 int ObStorageMetaCache::get_meta(
+    storage_io::BlockOwner &block_file,
     const ObStorageMetaValue::MetaType type,
     const ObStorageMetaKey &key,
     ObStorageMetaHandle &meta_handle,
@@ -461,7 +459,7 @@ int ObStorageMetaCache::get_meta(
   } else if (OB_FAIL(get(key, meta_handle.cache_handle_.get_cache_value()->value_,
       meta_handle.cache_handle_.get_cache_value()->cache_handle_))) {
     if (OB_UNLIKELY(OB_ENTRY_NOT_EXIST != ret)) {
-    } else if (OB_FAIL(prefetch(type, key, meta_handle, tablet))) {
+    } else if (OB_FAIL(prefetch(block_file, type, key, meta_handle, tablet))) {
     } else {
     }
   } else {
@@ -471,6 +469,7 @@ int ObStorageMetaCache::get_meta(
 }
 
 int ObStorageMetaCache::bypass_get_meta(
+    storage_io::BlockOwner &block_file,
     const ObStorageMetaValue::MetaType type,
     const ObStorageMetaKey &key,
     common::ObSafeArenaAllocator &allocator,
@@ -481,12 +480,13 @@ int ObStorageMetaCache::bypass_get_meta(
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_UNLIKELY(ObStorageMetaValue::TABLE_STORE == type)) {
     ret = OB_NOT_SUPPORTED;
-  } else if (OB_FAIL(get_meta_and_bypass_cache(type, key, allocator, meta_handle))) {
+  } else if (OB_FAIL(get_meta_and_bypass_cache(block_file, type, key, allocator, meta_handle))) {
   }
   return ret;
 }
 
 int ObStorageMetaCache::batch_get_meta_and_bypass_cache(
+    storage_io::BlockOwner &block_file,
       const common::ObIArray<ObStorageMetaValue::MetaType> &meta_types,
       const common::ObIArray<ObStorageMetaKey> &keys,
       common::ObSafeArenaAllocator &allocator,
@@ -505,7 +505,7 @@ int ObStorageMetaCache::batch_get_meta_and_bypass_cache(
 
       if (OB_UNLIKELY(ObStorageMetaValue::TABLE_STORE == meta_type)) {
         ret = OB_NOT_SUPPORTED;
-      } else if (OB_FAIL(get_meta_and_bypass_cache(meta_type, key, allocator, meta_handle))) {
+      } else if (OB_FAIL(get_meta_and_bypass_cache(block_file, meta_type, key, allocator, meta_handle))) {
       } else if (OB_FAIL(meta_handles.push_back(meta_handle))) {
       }
     }
@@ -517,6 +517,7 @@ int ObStorageMetaCache::batch_get_meta_and_bypass_cache(
 }
 
 int ObStorageMetaCache::prefetch(
+    storage_io::BlockOwner &block_file,
     const ObStorageMetaValue::MetaType type,
     const ObStorageMetaKey &key,
     ObStorageMetaHandle &meta_handle,
@@ -533,7 +534,7 @@ int ObStorageMetaCache::prefetch(
       ret = OB_ALLOCATE_MEMORY_FAILED;
       STORAGE_LOG(WARN, "allocate callback memory failed", K(ret));
     } else {
-      callback = new (buf) ObStorageMetaIOCallback(&io_allocator,
+      callback = new (buf) ObStorageMetaIOCallback(block_file, &io_allocator,
                                                    type,
                                                    key,
                                                    meta_handle.cache_handle_,
@@ -541,16 +542,13 @@ int ObStorageMetaCache::prefetch(
                                                    nullptr/*bypass_cache if nullptr*/);
       if (OB_FAIL(read_io(key.get_meta_addr(), *callback, meta_handle))) {
       }
-      if (OB_FAIL(ret) && OB_NOT_NULL(callback->get_allocator())) { //Avoid double_free with io_handle
-        callback->~ObStorageMetaIOCallback();
-        io_allocator.free(callback);
-      }
     }
   }
   return ret;
 }
 
 int ObStorageMetaCache::get_meta_and_bypass_cache(
+    storage_io::BlockOwner &block_file,
     const ObStorageMetaValue::MetaType type,
     const ObStorageMetaKey &key,
     common::ObSafeArenaAllocator &allocator,
@@ -568,17 +566,13 @@ int ObStorageMetaCache::get_meta_and_bypass_cache(
       ret = OB_ALLOCATE_MEMORY_FAILED;
       STORAGE_LOG(WARN, "allocate callback memory failed", K(ret));
     } else {
-      callback = new (buf) ObStorageMetaIOCallback(&io_allocator,
+      callback = new (buf) ObStorageMetaIOCallback(block_file, &io_allocator,
                                                    type,
                                                    key,
                                                    handle.cache_handle_,
                                                    nullptr/*tablet*/,
                                                    &allocator/*bypass_cache if nullptr*/);
       if (OB_FAIL(read_io(key.get_meta_addr(), *callback, handle))) {
-      }
-      if (OB_FAIL(ret) && OB_NOT_NULL(callback->get_allocator())) { //Avoid double_free with io_handle
-        callback->~ObStorageMetaIOCallback();
-        io_allocator.free(callback);
       }
     }
   }
@@ -591,6 +585,8 @@ int ObStorageMetaCache::read_io(
     ObStorageMetaHandle &handle)
 {
   int ret = OB_SUCCESS;
+  auto owner = storage_io::adopt_callback(&callback);
+  if (!owner) { return OB_ALLOCATE_MEMORY_FAILED; }
   if (OB_UNLIKELY(!meta_addr.is_valid())) {
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_UNLIKELY(!meta_addr.is_block())) {
@@ -599,12 +595,10 @@ int ObStorageMetaCache::read_io(
   } else {
     ObObjectReadInfo read_info;
     read_info.addr_ = meta_addr;
-    read_info.io_callback_ = &callback;
     read_info.io_desc_.set_mode(ObIOMode::READ);
-    read_info.io_desc_.set_wait_event(ObWaitEventIds::DB_FILE_DATA_READ);
     read_info.io_timeout_ms_ = config::_data_storage_io_timeout() / 1000L;
     handle.phy_addr_ = meta_addr;
-    if (OB_FAIL(ObObjectReaderWriter::async_read(read_info, handle.io_handle_))) {
+    if (OB_FAIL(ObObjectReaderWriter::async_read(callback.block_file_, read_info, handle.io_handle_, std::move(owner)))) {
     }
   }
   return ret;

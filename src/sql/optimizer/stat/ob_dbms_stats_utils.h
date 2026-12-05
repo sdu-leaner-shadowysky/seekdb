@@ -45,6 +45,22 @@ public:
                               int64_t end,
                               ObIArray<ObColumnStatParam> &target_col_params);
 
+  template <typename Histograms>
+  static int read_histogram_result(const ObObj &result_obj, Histograms &histograms)
+  {
+    int ret = OB_SUCCESS;
+    ObString result_str;
+    int64_t pos = 0;
+    if (result_obj.is_null()) {
+      // Null results leave the existing histogram unchanged.
+    } else if (OB_UNLIKELY(!result_obj.is_lob())) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(result_obj.get_string(result_str))) {
+    } else if (OB_FAIL(histograms.deserialize(result_str.ptr(), result_str.length(), pos))) {
+    }
+    return ret;
+  }
+
   static int check_range_skew(ObHistType hist_type,
                               const ObHistogram::Buckets &bkts,
                               int64_t standard_cnt,
@@ -87,6 +103,10 @@ public:
                                  const int64_t table_id,
                                  bool need_index_table,
                                  bool &is_valid);
+
+  static bool is_automatic_stat_monitoring_table(const int64_t table_id);
+
+  static bool is_automatic_column_usage_table(const int64_t table_id);
 
   static int check_is_sys_table(share::schema::ObSchemaGetterGuard &schema_guard,
                                    const int64_t table_id,
@@ -262,8 +282,7 @@ public:
 
   static int get_table_index_infos(share::schema::ObSchemaGetterGuard *schema_guard,
                                    const uint64_t table_id,
-                                   uint64_t *index_tid_arr,
-                                   int64_t &index_count);
+                                   ObIArray<uint64_t> &index_tids);
 
 private:
   static int batch_write(share::schema::ObSchemaGetterGuard *schema_guard,

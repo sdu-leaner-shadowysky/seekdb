@@ -62,6 +62,7 @@ public:
                        K_(is_batch_stmt),
                        K_(is_insert_up),
                        K_(is_main_table_in_fts_ddl),
+                       K_(is_embedded_vec_from_old_row),
                        K_(tz_info),
                        K_(table_param));
   uint64_t table_id_;
@@ -93,11 +94,13 @@ public:
       uint64_t is_update_pk_                    : 1;
       uint64_t is_vec_hnsw_index_vid_opt_       : 1;  // hnsw index vid opt for tables without pk
       uint64_t skip_check_schema_version_       : 1;  // skip storage schema_version validation for special internal writes
-      uint64_t reserved_                        : 51; //add new flag before reserved_
+      uint64_t is_embedded_vec_from_old_row_     : 1;  // new row contains a fetched embedding, not text
+      uint64_t reserved_                        : 50; //add new flag before reserved_
     };
   };
 protected:
-  ObDASDMLBaseCtDef(common::ObIAllocator &alloc, ObDASOpType op_type)
+  ObDASDMLBaseCtDef(common::ObIAllocator &alloc, ObDASOpType op_type,
+                    const data_plane::ObDmlTablePlan *schema_source = nullptr)
     : ObDASBaseCtDef(op_type),
       table_id_(common::OB_INVALID_ID),
       index_tid_(common::OB_INVALID_ID),
@@ -110,7 +113,7 @@ protected:
       old_row_projector_(alloc),
       new_row_projector_(alloc),
       tz_info_(),
-      table_param_(alloc),
+      table_param_(alloc, DAS_OP_TABLE_UPDATE == op_type, schema_source),
       flags_(0)
   {}
 };
@@ -119,7 +122,6 @@ typedef common::ObFixedArray<ObDASDMLBaseCtDef*, common::ObIAllocator> DASDMLCtD
 typedef common::ObArrayWrap<ObDASDMLBaseRtDef*> DASDMLRtDefArray;
 struct ObDASDMLBaseRtDef : ObDASBaseRtDef
 {
-  OB_UNIS_VERSION(1);
 public:
   INHERIT_TO_STRING_KV("ObDASBaseRtDef", ObDASBaseRtDef,
                        K_(timeout_ts),
@@ -174,7 +176,6 @@ typedef DASDMLCtDefArray DASInsCtDefArray;
 
 struct ObDASInsRtDef : ObDASDMLBaseRtDef
 {
-  OB_UNIS_VERSION(1);
 
 public:
   ObDASInsRtDef()
@@ -244,8 +245,8 @@ struct ObDASLockCtDef : ObDASDMLBaseCtDef
 {
   OB_UNIS_VERSION(1);
 public:
-  ObDASLockCtDef(common::ObIAllocator &alloc)
-    : ObDASDMLBaseCtDef(alloc, DAS_OP_TABLE_LOCK),
+  explicit ObDASLockCtDef(common::ObIAllocator &alloc, const data_plane::ObDmlTablePlan *schema_source = nullptr)
+    : ObDASDMLBaseCtDef(alloc, DAS_OP_TABLE_LOCK, schema_source),
       lock_flag_(data_plane::LF_NONE)
   { }
 
@@ -256,7 +257,6 @@ public:
 
 struct ObDASLockRtDef : ObDASDMLBaseRtDef
 {
-  OB_UNIS_VERSION(1);
 public:
   ObDASLockRtDef()
     : ObDASDMLBaseRtDef(DAS_OP_TABLE_LOCK),
@@ -369,7 +369,6 @@ public:
     blocksstable::ObDatumRow *cur_new_row_;
   };
 
-  OB_UNIS_VERSION(1);
   friend class Iterator;
   friend class NewRowIterator;
 
@@ -408,6 +407,7 @@ public:
     return buffer_list_.header_.next_ != nullptr ? buffer_list_.header_.next_->cnt_ : 0;
   }
    
+  int write_row(const common::ObIArray<ObExpr *> &exprs, ObEvalCtx &ctx, DmlRow *&stored_row);
   int add_row(const common::ObIArray<ObExpr*> &exprs,
               ObEvalCtx *ctx,
               DmlRow *&stored_row,
@@ -444,9 +444,6 @@ private:
   int add_row_to_store(const ObChunkDatumStore::ShadowStoredRow &sr,
                        ObChunkDatumStore::StoredRow **stored_sr);
   static DmlRow *get_next_dml_row(DmlRow *cur_row);
-  int serialize_buffer_list(char *buf, const int64_t buf_len, int64_t &pos) const;
-  int64_t get_buffer_list_serialize_size() const;
-  int deserialize_buffer_list(const char *buf, const int64_t data_len, int64_t &pos);
   int init_dml_shadow_row(int64_t column_cnt, bool strip_lob_locator);
 public:
   const static uint32_t DAS_ROW_DEFAULT_EXTEND_SIZE = 16;
@@ -473,7 +470,8 @@ public:
                    ObDASWriteBuffer &write_buffer,
                    common::ObIAllocator &alloc,
                    common::ObISrsProvider *srs_provider,
-                   const common::ObLobReadOptions *lob_read_options)
+                   const common::ObLobReadOptions *lob_read_options,
+                   bool force_text_embedding = false)
     : write_buffer_(write_buffer),
       das_ctdef_(das_ctdef),
       row_projector_(nullptr),
@@ -484,7 +482,9 @@ public:
       domain_iter_(nullptr),
       ft_doc_word_info_(nullptr),
       srs_provider_(srs_provider),
-      lob_read_options_(lob_read_options)
+      lob_read_options_(lob_read_options),
+      batch_size_(0),
+      force_text_embedding_(force_text_embedding)
   {
     set_ctdef(das_ctdef);
     batch_size_ = MIN(write_buffer_.get_row_cnt(), DEFAULT_BATCH_SIZE);
@@ -519,6 +519,7 @@ private:
   common::ObISrsProvider *srs_provider_;
   const common::ObLobReadOptions *lob_read_options_;
   int64_t batch_size_;
+  bool force_text_embedding_;
 };
 
 }  // namespace sql

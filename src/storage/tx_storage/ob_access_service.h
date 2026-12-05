@@ -27,6 +27,8 @@
 #include "storage/ls/ob_ls_tablet_service.h"
 #include "storage/access/ob_table_scan_range.h"
 
+namespace oceanbase::storage_io { struct BlockOwner; }
+
 namespace oceanbase
 {
 namespace common {
@@ -76,8 +78,7 @@ class ObAccessService : public common::ObITabletScan,
 public:
   ObAccessService();
   virtual ~ObAccessService();
-  int init(ObLSService *ls_service);
-  static int server_module_init(ObAccessService* &access_service);
+  int init(ObLSService *ls_service, storage_io::BlockOwner &blocks);
 
   void destroy();
 public:
@@ -278,15 +279,10 @@ public:
       const common::ObTabletID &tablet_id,
       int64_t &row_count_delta) const override;
   int run_io_benchmark(
-      common::ObIAllocator &allocator,
       int64_t &disk_random_read_speed,
       int64_t &disk_sequential_read_speed) const override;
 
 
-  int inner_tablet_scan(
-      const common::ObTabletID &tablet_id,
-      ObTableScanParam &param,
-      ObNewRowIterator *&result);
 
   int scan_block_stat(ObBlockStatScanParam &scan_param, ObBlockStatIterator &iter);
 
@@ -334,6 +330,7 @@ private:
       ObNewRowIterator *&result);
 
 private:
+  storage_io::BlockOwner *blocks_ = nullptr;
   bool is_inited_;
   ObLSService *ls_svr_;
 };

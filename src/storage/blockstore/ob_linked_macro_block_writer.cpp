@@ -16,7 +16,8 @@
 
 #define USING_LOG_PREFIX STORAGE
 
-#include "config_bridge.h"
+#include "storage/blocksstable/ob_storage_object_rw_info.h"
+#include "rust/config.h"
 #include "share/ob_server_struct.h"
 
 #include "storage/blockstore/ob_linked_macro_block_writer.h"
@@ -34,12 +35,13 @@ ObLinkedMacroBlockWriter::ObLinkedMacroBlockWriter()
 {
 }
 
-int ObLinkedMacroBlockWriter::init()
+int ObLinkedMacroBlockWriter::init(storage_io::BlockOwner &blocks)
 {
   int ret = OB_SUCCESS;
   if (OB_UNLIKELY(is_inited_)) {
     ret = OB_INIT_TWICE;
   } else {
+    blocks_ = &blocks;
     is_inited_ = true;
   }
   return ret;
@@ -56,14 +58,10 @@ int ObLinkedMacroBlockWriter::write_block(
   } else if (OB_UNLIKELY(nullptr == buf || buf_len < 0)) {
     ret = OB_INVALID_ARGUMENT;
   } else {
-    ObStorageObjectOpt opt;
-    opt.set_meta_macro_object_opt();
     ObStorageObjectWriteInfo write_info;
     write_info.size_ = buf_len;
     write_info.buffer_ = buf;
-    write_info.io_desc_.set_wait_event(ObWaitEventIds::DB_FILE_COMPACT_WRITE);
     write_info.io_desc_.set_sys_module_id(ObIOModule::LINKED_MACRO_BLOCK_IO);
-    write_info.io_desc_.set_sealed();
     write_info.io_timeout_ms_ = config::_data_storage_io_timeout() / 1000L;
     
     write_info.offset_ = 0;
@@ -94,8 +92,8 @@ int ObLinkedMacroBlockWriter::write_block(
     }
     if (OB_SUCC(ret)) {
       handle_.reset();
-      if (OB_FAIL(ObObjectManager::async_write_object(opt, write_info, handle_))) {
-      } else if (OB_FAIL(write_ctx_.add_macro_block_id(handle_.get_macro_id()))) {
+      if (OB_FAIL(handle_.allocate_and_write(*blocks_, write_info))) {
+      } else if (OB_FAIL(write_ctx_.add_macro_block(handle_))) {
       }
     }
   }
@@ -128,13 +126,10 @@ ObIArray<MacroBlockId> &ObLinkedMacroBlockWriter::get_meta_block_list()
 {
   return write_ctx_.get_macro_block_list();
 }
-int64_t ObLinkedMacroBlockWriter::get_meta_block_cnt() const
-{
-  return write_ctx_.get_macro_block_count();
-}
 
 void ObLinkedMacroBlockWriter::reset()
 {
+  blocks_ = nullptr;
   is_inited_ = false;
   write_ctx_.reset();
   handle_.reset();
@@ -143,6 +138,7 @@ void ObLinkedMacroBlockWriter::reset()
 
 void ObLinkedMacroBlockWriter::reuse_for_next_round()
 {
+  blocks_ = nullptr;
   is_inited_ = false;
   handle_.reset();
   entry_block_id_.reset();
@@ -159,17 +155,14 @@ ObLinkedMacroBlockItemWriter::ObLinkedMacroBlockItemWriter()
 {
 }
 
-int ObLinkedMacroBlockItemWriter::init(const bool need_disk_addr, const ObMemAttr &mem_attr)
+int ObLinkedMacroBlockItemWriter::init(storage_io::BlockOwner &blocks, const bool need_disk_addr, const ObMemAttr &mem_attr)
 {
   int ret = OB_SUCCESS;
-  const int64_t macro_block_size = OB_STORAGE_OBJECT_MGR.get_macro_block_size();
+  const int64_t macro_block_size = OB_DEFAULT_MACRO_BLOCK_SIZE;
   if (OB_UNLIKELY(is_inited_)) {
     ret = OB_INIT_TWICE;
   } else if (FALSE_IT(allocator_.set_attr(mem_attr))) {
-  } else if (OB_FAIL(block_writer_.init())) {
-  } else if (OB_ISNULL(io_buf_ = static_cast<char *>(allocator_.alloc(macro_block_size)))) {
-    ret = OB_ALLOCATE_MEMORY_FAILED;
-  } else if (FALSE_IT(MEMSET(io_buf_, 0, macro_block_size))) {
+  } else if (OB_FAIL(block_writer_.init(blocks))) {
   } else if (OB_FAIL(common_header_.set_attr(ObMacroBlockCommonHeader::LinkedBlock))) {
   } else {
     need_disk_addr_ = need_disk_addr;
@@ -193,6 +186,11 @@ int ObLinkedMacroBlockItemWriter::write_item(
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_ISNULL(item_buf)) {
     ret = OB_INVALID_ARGUMENT;
+  } else if (nullptr == io_buf_
+      && OB_ISNULL(io_buf_ = static_cast<char *>(allocator_.alloc(io_buf_size_)))) {
+    // Most tablets keep their macro IDs inline and never write an item.
+    // Allocation failure leaves the initialized, empty writer retryable.
+    ret = OB_ALLOCATE_MEMORY_FAILED;
   } else {
     const int64_t real_item_size = sizeof(ObLinkedMacroBlockItemHeader) + item_buf_len;
     int64_t remain_size = io_buf_size_ - io_buf_pos_;
@@ -349,6 +347,9 @@ int ObLinkedMacroBlockItemWriter::write_block()
     static_cast<int32_t>(io_buf_pos_ - common_header_.get_serialize_size()));
   MacroBlockId pre_block_id;
   const int64_t upper_align_size = upper_align(io_buf_pos_, DIO_ALIGN_SIZE);
+  // Headers and items cover the payload; do not persist uninitialized padding
+  // (or bytes from a previous, larger block when this buffer is reused).
+  MEMSET(io_buf_ + io_buf_pos_, 0, upper_align_size - io_buf_pos_);
   if (OB_FAIL(block_writer_.write_block(
         io_buf_, upper_align_size, common_header_, linked_header_, pre_block_id))) {
   } else if (OB_FAIL(set_pre_block_inflight_items_addr(pre_block_id))) {
@@ -375,22 +376,6 @@ int ObLinkedMacroBlockItemWriter::get_entry_block(MacroBlockId &entry_block) con
     } else {
       entry_block = block_writer_.get_entry_block();
     }
-  }
-  return ret;
-}
-
-int64_t ObLinkedMacroBlockItemWriter::get_item_disk_addr(
-  const int64_t item_idx, ObMetaDiskAddr &addr) const
-{
-  int ret = OB_SUCCESS;
-  if (OB_UNLIKELY(!is_closed_)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_UNLIKELY(item_idx > item_disk_addr_arr_.count() - 1)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (OB_UNLIKELY(!is_closed_)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else {
-    addr = item_disk_addr_arr_.at(item_idx);
   }
   return ret;
 }

@@ -16,8 +16,8 @@
 
 #define USING_LOG_PREFIX SQL_OPT
 #include "sql/optimizer/ob_log_table_scan.h"
+#include <inttypes.h>
 #include "sql/optimizer/ob_log_join.h"
-#include "data_plane/access/ob_tablet_split_type.h"
 #include "query/vector/ob_vector_index_util.h"
 #include "sql/das/ob_domain_id.h"
 
@@ -490,7 +490,8 @@ int ObLogTableScan::generate_access_exprs()
   } else if (has_es_match() && OB_FAIL(prepare_match_dep_exprs())) {
   } else if (OB_FAIL(generate_necessary_domain_exprs())) {
   } else if (OB_FAIL(allocate_group_id_expr())) {
-  } else if (NULL != group_id_expr_ && use_batch_ && OB_FAIL(access_exprs_.push_back(group_id_expr_))) {
+  } else if (NULL != group_id_expr_ && use_batch_
+             && OB_FAIL(add_var_to_array_no_dup(access_exprs_, group_id_expr_))) {
   } else if (OB_FAIL(append_array_no_dup(access_exprs_, rowkey_exprs_))) {
   } else if (OB_FAIL(append_array_no_dup(access_exprs_, part_exprs_))) {
   } else if (is_spatial_index_ && OB_FAIL(append_array_no_dup(access_exprs_, spatial_exprs_))) {
@@ -960,6 +961,9 @@ int ObLogTableScan::allocate_group_id_expr()
   ObRawExpr *group_id_expr = nullptr;
   if (OB_ISNULL(get_plan())) {
     ret = OB_ERR_UNEXPECTED;
+  } else if (!use_group_id() || group_id_expr_ != nullptr) {
+    // get_op_exprs() may be called more than once while a graph operator
+    // registers child DAS expressions. Keep the same pseudo column instance.
   } else if (use_group_id() && OB_FAIL(ObOptimizerUtil::allocate_group_id_expr(get_plan(), group_id_expr))) {
   } else {
     group_id_expr_ = group_id_expr;
@@ -999,7 +1003,7 @@ int ObLogTableScan::generate_necessary_rowkey_and_partkey_exprs()
   } else if (OB_FAIL(get_mbr_column_exprs(table_id_, spatial_exprs_))) {
   } else if (is_table_without_pk && is_index_global_ && index_back_ &&
              OB_FAIL(get_part_column_exprs(table_id_, ref_table_id_, part_exprs_))) {
-  } else if ((has_lob_column || need_get_rowkey_exprs())
+  } else if ((has_lob_column || need_get_rowkey_exprs()) && rowkey_exprs_.empty()
       && OB_FAIL(get_plan()->get_rowkey_exprs(table_id_, ref_table_id_, rowkey_exprs_))) {
   } else { /*do nothing*/ }
   return ret;
@@ -1405,13 +1409,14 @@ int ObLogTableScan::get_plan_item_info(PlanText &plan_text,
     if (OB_ISNULL(plan)) {
       ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(explain_index_selection_info(buf, buf_len, pos))) {
+    } else if (plan_text.for_cached_plan_ && OB_FAIL(explain_storage_estimates(buf, buf_len, pos))) {
     } else if (OB_ISNULL(table_meta =
       plan->get_basic_table_metas().get_table_meta_by_table_id(table_id_))) {
       //do nothing
     } else if (OB_FAIL(print_stats_version(*table_meta, buf, buf_len, pos))) {
     } else if (OB_FAIL(BUF_PRINTF(NEW_LINE))) {
     } else if (OB_FAIL(BUF_PRINTF(OUTPUT_PREFIX))) {
-    } else if (OB_FAIL(BUF_PRINTF("dynamic sampling level:%ld", table_meta->get_ds_level()))) {
+    } else if (OB_FAIL(BUF_PRINTF("dynamic sampling level:%" PRId64 "", table_meta->get_ds_level()))) {
     } else if (OB_NOT_NULL(est_cost_info_) &&
                OB_FAIL(print_est_method(est_cost_info_->est_method_, buf, buf_len, pos))) {
     }
@@ -1694,27 +1699,27 @@ int ObLogTableScan::explain_index_selection_info(char *buf,
     } else if (OB_FAIL(BUF_PRINTF("  %.*s:", table_name_.length(), table_name_.ptr()))) {
     } else if (OB_FAIL(BUF_PRINTF(NEW_LINE))) {
     } else if (OB_FAIL(BUF_PRINTF(OUTPUT_PREFIX))) {
-    } else if (OB_FAIL(BUF_PRINTF("table_rows:%ld",
+    } else if (OB_FAIL(BUF_PRINTF("table_rows:%" PRId64 "",
                             static_cast<int64_t>(get_table_row_count())))) {
     } else if (OB_FAIL(BUF_PRINTF(NEW_LINE))) {
     } else if (OB_FAIL(BUF_PRINTF(OUTPUT_PREFIX))) {
-    } else if (OB_FAIL(BUF_PRINTF("physical_range_rows:%ld",
+    } else if (OB_FAIL(BUF_PRINTF("physical_range_rows:%" PRId64 "",
                             static_cast<int64_t>(get_phy_query_range_row_count())))) {
     } else if (OB_FAIL(BUF_PRINTF(NEW_LINE))) {
     } else if (OB_FAIL(BUF_PRINTF(OUTPUT_PREFIX))) {
-    } else if (OB_FAIL(BUF_PRINTF("logical_range_rows:%ld",
+    } else if (OB_FAIL(BUF_PRINTF("logical_range_rows:%" PRId64 "",
                             static_cast<int64_t>(get_logical_query_range_row_count())))) {
     } else if (OB_FAIL(BUF_PRINTF(NEW_LINE))) {
     } else if (OB_FAIL(BUF_PRINTF(OUTPUT_PREFIX))) {
-    } else if (OB_FAIL(BUF_PRINTF("index_back_rows:%ld",
+    } else if (OB_FAIL(BUF_PRINTF("index_back_rows:%" PRId64 "",
                             static_cast<int64_t>(get_index_back_row_count())))) {
     } else if (OB_FAIL(BUF_PRINTF(NEW_LINE))) {
     } else if (OB_FAIL(BUF_PRINTF(OUTPUT_PREFIX))) {
-    } else if (OB_FAIL(BUF_PRINTF("output_rows:%ld",
+    } else if (OB_FAIL(BUF_PRINTF("output_rows:%" PRId64 "",
                             static_cast<int64_t>(get_output_row_count())))) {
     } else if (OB_FAIL(BUF_PRINTF(NEW_LINE))) {
     } else if (OB_FAIL(BUF_PRINTF(OUTPUT_PREFIX))) {
-    } else if (OB_FAIL(BUF_PRINTF("table_dop:%ld", get_parallel()))) {
+    } else if (OB_FAIL(BUF_PRINTF("table_dop:%" PRId64 "", get_parallel()))) {
     } else if (OB_FAIL(BUF_PRINTF(NEW_LINE))) {
     } else if (OB_FAIL(BUF_PRINTF(OUTPUT_PREFIX))) {
     } else if (OB_FAIL(BUF_PRINTF("dop_method:%.*s", op_parallel_rule_name.length(),
@@ -1772,6 +1777,31 @@ int ObLogTableScan::explain_index_selection_info(char *buf,
         if (OB_FAIL(ret)) {
         } else if (OB_FAIL(BUF_PRINTF("]"))) {
         } else { /* Do nothing */ }
+      }
+    }
+  }
+  return ret;
+}
+
+int ObLogTableScan::explain_storage_estimates(char *buf, int64_t buf_len, int64_t &pos) const
+{
+  int ret = OB_SUCCESS;
+  const ObIArray<ObEstRowCountRecord> &est_records = get_est_row_count_record();
+  if (OB_SUCC(ret) && est_records.count() > 0) {
+    // print est row count infos
+    if (OB_FAIL(BUF_PRINTF(", estimation info[table_id:%" PRId64 ",", est_records.at(0).table_id_))) {
+    }
+    for (int64_t i = 0; OB_SUCC(ret) && i < est_records.count(); ++i) {
+      const ObEstRowCountRecord &record = est_records.at(i);
+      if (OB_FAIL(BUF_PRINTF(
+                  " (table_type:%" PRId64 ", version:%" PRId64 "-%" PRId64 "-%" PRId64 ", logical_rc:%" PRId64 ", physical_rc:%" PRId64 ")%c",
+                  record.table_type_,
+                  record.version_range_.base_version_,
+                  record.version_range_.multi_version_start_,
+                  record.version_range_.snapshot_version_,
+                  record.logical_row_count_,
+                  record.physical_row_count_,
+                  i == est_records.count() - 1 ? ']' : ','))) {
       }
     }
   }
@@ -2516,7 +2546,8 @@ int ObLogTableScan::get_text_retrieval_calc_exprs(ObTextRetrievalInfo &tr_info,
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(all_exprs.push_back(tr_info.related_doc_cnt_))) {
   } else if (OB_FAIL(all_exprs.push_back(tr_info.total_doc_cnt_))) {
-  } else if (OB_FAIL(all_exprs.push_back(tr_info.relevance_expr_))) {
+  } else if (OB_FAIL(all_exprs.push_back(tr_info.token_cnt_column_))) {
+  } else if (OB_FAIL(all_exprs.push_back(tr_info.doc_length_column_))) {
   } else if (OB_FAIL(all_exprs.push_back(tr_info.match_expr_))) {
   } else if (nullptr != tr_info.pushdown_match_filter_
       && OB_FAIL(all_exprs.push_back(tr_info.pushdown_match_filter_))) {
@@ -3674,16 +3705,10 @@ int ObLogTableScan::prepare_text_retrieval_dep_exprs(ObTextRetrievalInfo &tr_inf
   ObColumnRefRawExpr *docid_or_rowkey_column = nullptr;
   ObAggFunRawExpr *related_doc_cnt = nullptr;
   ObAggFunRawExpr *total_doc_cnt = nullptr;
-  ObOpPseudoColumnRawExpr *avg_doc_token_cnt_expr = nullptr;
-  ObOpRawExpr *relevance_expr = nullptr;
-  ObRawExprResType avg_doc_token_cnt_res_type;
-  avg_doc_token_cnt_res_type.set_type(ObDoubleType);
-  avg_doc_token_cnt_res_type.set_accuracy(ObAccuracy::MAX_ACCURACY[ObDoubleType]);
-  bool need_est_avg_doc_token_cnt = false;
   if (OB_NOT_NULL(tr_info.docid_or_rowkey_column_) &&
       OB_NOT_NULL(tr_info.token_column_) && OB_NOT_NULL(tr_info.token_cnt_column_) &&
       OB_NOT_NULL(tr_info.total_doc_cnt_) &&
-      OB_NOT_NULL(tr_info.related_doc_cnt_) && OB_NOT_NULL(tr_info.relevance_expr_)) {
+      OB_NOT_NULL(tr_info.related_doc_cnt_) && OB_NOT_NULL(tr_info.doc_length_column_)) {
     // do nothing, exprs already generated
   } else if (OB_ISNULL(get_stmt()) || OB_ISNULL(get_plan()) ||
              OB_ISNULL(expr_factory = &get_plan()->get_optimizer_context().get_expr_factory()) ||
@@ -3768,20 +3793,6 @@ int ObLogTableScan::prepare_text_retrieval_dep_exprs(ObTextRetrievalInfo &tr_inf
     } else if (OB_FAIL(expr_factory->create_raw_expr(T_FUN_COUNT, total_doc_cnt))) {
     } else if (OB_FAIL(total_doc_cnt->add_real_param_expr(docid_or_rowkey_column))) {
     } else if (OB_FAIL(total_doc_cnt->formalize(session_info))) {
-    } else if (FALSE_IT(need_est_avg_doc_token_cnt = true)) {
-    } else if (OB_FAIL(ObRawExprUtils::build_op_pseudo_column_expr(
-        *expr_factory,
-        T_PSEUDO_COLUMN,
-        "avg_doc_token_cnt_expr",
-        avg_doc_token_cnt_res_type,
-        avg_doc_token_cnt_expr))) {
-    } else if (OB_FAIL(avg_doc_token_cnt_expr->formalize(session_info))) {
-    } else if (OB_FAIL(ObRawExprUtils::build_bm25_expr(*expr_factory, related_doc_cnt,
-                                                      token_cnt_column, total_doc_cnt,
-                                                      doc_length_column, avg_doc_token_cnt_expr,
-                                                      relevance_expr, need_est_avg_doc_token_cnt,
-                                                      session_info))) {
-    } else if (OB_FAIL(relevance_expr->formalize(session_info))) {
     } else if (OB_FAIL(copier.copy(related_doc_cnt->get_param_expr(0)))) {
     } else if (OB_FAIL(copier.copy(total_doc_cnt->get_param_expr(0)))) {
     } else {
@@ -3791,8 +3802,6 @@ int ObLogTableScan::prepare_text_retrieval_dep_exprs(ObTextRetrievalInfo &tr_inf
       tr_info.doc_length_column_ = doc_length_column;
       tr_info.related_doc_cnt_ = related_doc_cnt;
       tr_info.total_doc_cnt_ = total_doc_cnt;
-      tr_info.avg_doc_token_cnt_ = need_est_avg_doc_token_cnt ? avg_doc_token_cnt_expr : nullptr;
-      tr_info.relevance_expr_ = relevance_expr;
     }
   }
   return ret;
@@ -3906,8 +3915,22 @@ int ObLogTableScan::generate_filter_monotonicity()
   } else {
     for (int64_t i = 0; OB_SUCC(ret) && i < get_filter_exprs().count(); ++i) {
       col_exprs.reuse();
-      if (OB_ISNULL(filter_expr = get_filter_exprs().at(i))) {
+      bool monotonicity_generated = false;
+      filter_expr = get_filter_exprs().at(i);
+      if (OB_ISNULL(filter_expr)) {
         ret = OB_ERR_UNEXPECTED;
+      } else {
+        for (int64_t j = 0;
+             !monotonicity_generated && j < filter_monotonicity_.count();
+             ++j) {
+          monotonicity_generated =
+              filter_expr == filter_monotonicity_.at(j).filter_expr_;
+        }
+      }
+      if (OB_FAIL(ret)) {
+      } else if (monotonicity_generated) {
+        // get_op_exprs() can be revisited while graph DAS expressions are
+        // registered. Reuse the existing assist expressions in that case.
       } else if (T_OP_GT != filter_expr->get_expr_type() &&
                  T_OP_GE != filter_expr->get_expr_type() &&
                  T_OP_LT != filter_expr->get_expr_type() &&
@@ -4239,24 +4262,6 @@ int ObLogTableScan::check_das_need_scan_with_domain_id()
             if (OB_FAIL(with_domain_types_.push_back(i))) {
             } else if (ddl_table_schema->is_vec_ivfflat_cid_vector_index()) {
               // TODO(@liyao): use merge_iter to fill cid_vector
-              // uint64_t vec_cid_col_id = OB_INVALID_ID;
-              // for (int64_t i = 0; OB_SUCC(ret) && i < ddl_table_schema->get_column_count() && OB_INVALID_ID == vec_cid_col_id; ++i) {
-              //   const ObColumnSchemaV2 *col_schema = nullptr;
-              //   if (OB_ISNULL(col_schema = ddl_table_schema->get_column_schema_by_idx(i))) {
-              //     ret = OB_ERR_UNEXPECTED;
-              //     LOG_WARN("unexpected col_schema, is nullptr", K(ret), K(i), KPC(ddl_table_schema));
-              //   } else if (col_schema->is_vec_ivf_center_id_column()) {
-              //     vec_cid_col_id = col_schema->get_column_id();
-              //   }
-              // }
-              // if (OB_SUCC(ret)) {
-              //   if (OB_INVALID_ID == vec_cid_col_id) {
-              //     ret = OB_ERR_UNEXPECTED;
-              //     LOG_WARN("invalid cid col in centriod table", K(ret));
-              //   } else if (OB_FAIL(vec_id_cols.push_back(vec_cid_col_id))) {
-              //     LOG_WARN("failed to push back array", K(ret));
-              //   }
-              // }
             } else if (cur_type == ObDomainIdUtils::ObDomainIDType::EMB_VEC) {
               uint64_t vec_cid_col_id = OB_INVALID_ID;
               for (int64_t i = 0; OB_SUCC(ret) && i < ddl_table_schema->get_column_count() && OB_INVALID_ID == vec_cid_col_id; ++i) {

@@ -20,6 +20,8 @@
 #include "observer/virtual_table/ob_virtual_table_scanner_iterator.h"
 
 
+namespace oceanbase::storage_io { struct BlockOwner; }
+
 namespace oceanbase
 {
 namespace common
@@ -33,7 +35,7 @@ namespace observer
 class ObInfoSchemaDiskStatTable : public common::ObVirtualTableScannerIterator
 {
 public:
-  ObInfoSchemaDiskStatTable();
+  explicit ObInfoSchemaDiskStatTable(const storage_io::BlockOwner &block_file);
   virtual ~ObInfoSchemaDiskStatTable();
   virtual int inner_get_next_row(common::ObNewRow *&row);
   virtual void reset();
@@ -46,10 +48,9 @@ private:
         TOTAL_SIZE = common::OB_APP_MIN_COLUMN_ID,
     USED_SIZE,
     FREE_SIZE,
-    IS_DISK_VALID,
-    DISK_ERROR_BEGIN_TS,
     ALLOCATED_SIZE
   };
+  const storage_io::BlockOwner &block_file_;
   common::ObAddr *addr_;
   common::ObString ipstr_;
   int32_t port_;

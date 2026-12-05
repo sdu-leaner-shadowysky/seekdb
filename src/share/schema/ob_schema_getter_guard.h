@@ -26,6 +26,7 @@
 #include "share/schema/ob_routine_info.h"
 #include "share/schema/ob_outline_mgr.h"
 #include "share/schema/ob_ai_model_mgr.h"
+#include "share/schema/graph_schema.h"
 #include "share/schema/ob_objpriv_mysql_schema_struct.h"
 #include "lib/net/ob_sql_tls_info.h"
 
@@ -70,6 +71,8 @@ class ObTriggerInfo;
 class ObUserInfo;
 class SchemaName;
 struct ObNeedPriv;
+struct ObNeedPrivView;
+struct ObCachedStmtNeedPrivs;
 struct ObSessionPrivInfo;
 struct ObStmtNeedPrivs;
 struct ObUserLoginInfo;
@@ -145,14 +148,9 @@ public:
 
 	int get_schema_version(int64_t &schema_version) const;
 
-  /*
-   * with_global_index: if index_tid_array contains global index.
-   * with_domain_index: if index_tid_array contains domain index.
-   */
-	int get_can_read_index_array(
+  int get_can_read_index_array(
       const uint64_t table_id,
-      uint64_t *index_tid_array,
-      int64_t &size,
+      common::ObIArray<uint64_t> &index_ids,
       bool with_global_index = true,
       bool with_domain_index = true,
       bool with_spatial_index = true,
@@ -178,7 +176,6 @@ public:
 	int get_user_schemas_in_runtime(common::ObIArray<const ObUserInfo *> &user_schemas);
 	int get_database_schemas_in_runtime(common::ObIArray<const  ObDatabaseSchema *> &database_schemas);
 	int get_table_schemas_in_runtime(common::ObIArray<const ObTableSchema *> &table_schemas);
-  int get_view_schemas_in_runtime(common::ObIArray<const ObTableSchema *> &table_schemas);
 	int get_outline_infos_in_runtime(common::ObIArray<const ObOutlineInfo *> &outline_infos);
 	int get_routine_infos_in_runtime(common::ObIArray<const ObRoutineInfo *> &routine_infos);
 	int get_trigger_infos_in_runtime(common::ObIArray<const ObTriggerInfo *> &triger_infos);
@@ -302,6 +299,7 @@ public:
 
   // for readonly
   int verify_read_only(const ObStmtNeedPrivs &stmt_need_privs);
+  int verify_read_only(const ObCachedStmtNeedPrivs &stmt_need_privs);
   int is_user_empty_passwd(const ObUserLoginInfo &login_info, bool &is_empty_passwd_account);
   int check_user_access(const ObUserLoginInfo &login_info,
                         ObSessionPrivInfo &s_priv,
@@ -330,6 +328,9 @@ public:
   int check_priv(const ObSessionPrivInfo &session_priv,
                  const common::ObIArray<uint64_t> &enable_role_id_array,
                  const ObStmtNeedPrivs &stmt_need_privs);
+  int check_priv(const ObSessionPrivInfo &session_priv,
+                 const common::ObIArray<uint64_t> &enable_role_id_array,
+                 const ObCachedStmtNeedPrivs &stmt_need_privs);
   int check_priv_or(const ObSessionPrivInfo &session_priv,
                     const common::ObIArray<uint64_t> &enable_role_id_array,
                     const ObStmtNeedPrivs &stmt_need_privs);
@@ -340,10 +341,10 @@ public:
                       bool print_warn = true);
   int check_single_table_priv(const ObSessionPrivInfo &session_priv,
                               const common::ObIArray<uint64_t> &enable_role_id_array,
-                              const ObNeedPriv &table_need_priv);
+                              const ObNeedPrivView &table_need_priv);
   int check_single_table_priv_or(const ObSessionPrivInfo &session_priv,
                                  const common::ObIArray<uint64_t> &enable_role_id_array,
-                                 const ObNeedPriv &table_need_priv);
+                                 const ObNeedPrivView &table_need_priv);
 
   int check_priv_any_column_priv(const ObSessionPrivInfo &session_priv,
                                  const common::ObIArray<uint64_t> &enable_role_id_array,
@@ -613,13 +614,18 @@ public:
 
   int check_routine_priv(const ObSessionPrivInfo &session_priv,
                          const common::ObIArray<uint64_t> &enable_role_id_array,
-                         const ObNeedPriv &routine_need_priv);
+                         const ObNeedPrivView &routine_need_priv);
 
   int check_routine_definer_existed(const ObString &user_name, bool &existed);
   int get_obj_mysql_priv_with_obj_name(const ObString &obj_name,
                                        const uint64_t obj_type,
                                        ObIArray<const ObObjMysqlPriv *> &obj_privs,
                                        bool reset_flag);
+
+  int get_graph_schema(uint64_t graph_id, const GraphSchema *&schema);
+  int get_graph_schema(uint64_t database_id, const common::ObString &name,
+                       const GraphSchema *&schema);
+  int get_graph_schemas(common::ObIArray<const GraphSchema *> &schemas);
 
   // ai function
   int get_ai_model_schema(
@@ -646,8 +652,14 @@ private:
                       const common::ObIArray<uint64_t> &enable_role_id_array,
                       const ObPrivSet priv_set,
                       bool check_all = true);
-  int verify_db_read_only(const ObNeedPriv &need_priv);
-  int verify_table_read_only(const ObNeedPriv &need_priv);
+  template <typename T>
+  int verify_read_only_impl(const common::ObIArray<T> &need_privs);
+  template <typename T>
+  int check_priv_impl(const ObSessionPrivInfo &session_priv,
+                      const common::ObIArray<uint64_t> &enable_role_id_array,
+                      const common::ObIArray<T> &need_privs);
+  int verify_db_read_only(const ObNeedPrivView &need_priv);
+  int verify_table_read_only(const ObNeedPrivView &need_priv);
 
   // for privilege
   int add_role_id_recursively(const uint64_t role_id,
@@ -711,13 +723,13 @@ private:
 
   int check_priv_db_or_(const ObSessionPrivInfo &session_priv,
                         const common::ObIArray<uint64_t> &enable_role_id_array,
-                        const ObNeedPriv &need_priv,
+                        const ObNeedPrivView &need_priv,
                         const ObPrivMgr &priv_mgr,
                         const uint64_t user_id,
                         bool& pass);
   int check_priv_table_or_(const ObSessionPrivInfo &session_priv,
                            const common::ObIArray<uint64_t> &enable_role_id_array,
-                           const ObNeedPriv &need_priv,
+                           const ObNeedPrivView &need_priv,
                            const ObPrivMgr &priv_mgr,
                            const uint64_t user_id,
                            bool& pass);
@@ -725,7 +737,7 @@ private:
                                    common::ObIArray<const ObTableSchema *> &table_schemas);
   int check_single_table_priv_for_update_(const ObSessionPrivInfo &session_priv,
                                           const common::ObIArray<uint64_t> &enable_role_id_array,
-                                          const ObNeedPriv &table_need_priv,
+                                          const ObNeedPrivView &table_need_priv,
                                           const ObPrivMgr &priv_mgr);
   int check_activate_all_role_var(bool &activate_all_role);
 private:

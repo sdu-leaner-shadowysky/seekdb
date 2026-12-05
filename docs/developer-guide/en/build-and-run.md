@@ -20,11 +20,19 @@ The repository's `build.py` downloads the Bazel version pinned in `.bazelversion
 ./build.py build seekdb
 ```
 
-`init` prepares platform dependencies; run it on the first build or after dependency metadata changes. For incremental builds, repeat only the `build` command. The resulting binary is `build/bin/src/observer/seekdb`.
+`init` prepares Rust and platform dependencies; run it on the first build or after dependency metadata or `rust-toolchain.toml` changes. For incremental builds, repeat only the `build` command. The resulting binary is `build/bin/src/observer/seekdb`.
 
 Put all options after the command, including Bazel startup options such as `--batch` and `--bazelrc`. `build.py` reads the installed Bazel's option definitions on each invocation and moves startup options before the command internally. Keep Bazel's original option names, including underscores.
 
-On Windows, use `python build.py` with the same commands. For C++ test targets, see [Write and run unit tests](unittest.md). When you change Rust dependencies, commit the updated `rust/Cargo.lock`.
+On Windows, use `python build.py` with the same commands. For C++ test targets, see [Write and run unit tests](unittest.md). When you change Rust dependencies, commit the updated `Cargo.lock`.
+
+## Rust build declarations
+
+The Cargo workspace manifest, lockfile, and toolchain pin live at the repository root. Each crate has a BUILD.bazel using standard rules_rust rules. Community dependencies, aliases, and editions come from crate_universe through all_crate_deps, aliases, and crate_edition; local dependencies, source inputs, and enabled features are explicit in BUILD files. Local dependency edges must also be declared in Cargo.toml for Cargo users.
+
+Use rust/logger/BUILD.bazel as a small example, or rust/config/BUILD.bazel for generated inputs. Add a module that belongs in the final archive to rust/seekdb-rust's Cargo.toml, BUILD.bazel, and src/lib.rs. CXX interfaces are registered in rust/modules.bzl, which also collects bridge objects for the final C++ link. Share feature constants between a Rust target and its CXX generator when needed, as sql-nio does. New modules do not require changes to MODULE.bazel, SDK initialization, or the C++ link list.
+
+Native targets use the pinned stable Rust SDK. Wasm uses its pinned nightly and the patched standard library prepared by `init --wasm`. Cargo target dependencies select the platform's community dependencies; the shared sql-nio feature map selects native networking or Wasm memory transport for both Rust and CXX. Ordinary builds track manifest and lockfile changes without another init.
 
 ## Set build concurrency
 
@@ -46,7 +54,7 @@ Specify your REAPI service address and concurrency:
 ./build.py build --remote_executor=grpc://HOST:PORT --jobs=100 seekdb
 ```
 
-The default strategies in `.bazelrc` prefer remote execution for C++ compilation and use local execution when no remote executor is configured. Set `--remote_executor` without adding `--config=remote`. Cargo, generators, and linking run locally. The default local strategy order is `worker,sandboxed,local`, preserving the preference for sandboxing. Explicit execution strategies on the command line override these defaults. If the service requires an SSH tunnel, establish the tunnel separately.
+The default strategies in `.bazelrc` prefer remote execution for C++ compilation and use local execution when no remote executor is configured. Set `--remote_executor` without adding `--config=remote`. Rust compilation, generators, and linking run locally. The default local strategy order is `worker,sandboxed,local` on Linux and macOS, and `worker,local` on Windows, where Bazel does not support sandboxing. Explicit execution strategies on the command line override these defaults. If the service requires an SSH tunnel, establish the tunnel separately.
 
 With `--config=remote` or a nonempty `--remote_executor` on the command line, `--jobs` only controls total concurrency. Bazel still detects the local CPU budget automatically unless you set it separately with `--local_resources=cpu=N`.
 
@@ -78,13 +86,15 @@ Run `./build.py info output_base` to locate the working directory and `./build.p
 
 ## Reuse build caches
 
-Bazel binaries and the default action cache are shared between checkouts. Their base directory is `~/.cache/bazel` on Linux, `~/Library/Caches/bazel` on macOS, or `%LOCALAPPDATA%/bazel` on Windows. Linux honors `XDG_CACHE_HOME`. Bazel manages its shared repository download cache separately.
+The launcher shares downloaded Bazel binaries between checkouts. Its cache root is `~/.cache/bazel` on Linux, `~/Library/Caches/bazel` on macOS, or `%LOCALAPPDATA%/bazel` on Windows. On Linux, `XDG_CACHE_HOME` replaces `~/.cache`. Use `--launcher_cache_dir PATH` after the command to override the launcher cache root.
 
-Use `--launcher_cache_dir PATH` for the Bazel binary cache, `--disk_cache=PATH` for build actions, or `--repository_cache=PATH` for downloaded dependencies. All go after the command. For example:
+To share build action results between checkouts, enable the disk cache in your user `~/.bazelrc`:
 
-```bash
-./build.py build --launcher_cache_dir=/data/bazel --disk_cache=/data/bazel-actions seekdb
+```bazelrc
+build --disk_cache=/absolute/path/to/bazel-actions
 ```
+
+You can override that path for one invocation with `./build.py build --disk_cache=PATH seekdb`. Each checkout can build incrementally using its own output directory. Bazel manages the repository download cache separately. Set `--repository_cache=PATH` to change its location.
 
 To change dependency download settings, use Bazel's `--registry=URL` or `--downloader_config=PATH` after the command.
 
@@ -117,26 +127,48 @@ Build the affected target with `./build.py build //package:target`. Existing mod
 
 ## Run a local instance
 
-Prepare an isolated deployment and start seekdb through the repository's `obd.sh` wrapper:
+### Install the MySQL client
+
+Install the client package on your development machine. Check that `mysql --version` works on your path.
+
+- On Ubuntu, install the client with `sudo apt install mysql-client`. See the [Ubuntu package details](https://packages.ubuntu.com/noble/mysql-client).
+- On macOS, run `brew install mysql-client@8.4`, then run `export PATH="$(brew --prefix mysql-client@8.4)/bin:$PATH"`. See the [Homebrew formula](https://formulae.brew.sh/formula/mysql-client@8.4).
+- On RPM-based Linux, configure the MySQL Yum repository for your distribution. Then install the `mysql-community-client` package. See the [MySQL Yum repository guide](https://dev.mysql.com/doc/refman/8.4/en/linux-installation-yum-repo.html).
+
+### Start and connect
+
+On Linux and macOS, use the instance helper to start seekdb and wait for it to accept connections.
 
 ```bash
-./tools/deploy/obd.sh prepare -p /tmp/obtest
-./tools/deploy/obd.sh deploy -c ./tools/deploy/single.yaml
+python3 tools/deploy/sdb.py start \
+  --binary build/bin/src/observer/seekdb \
+  --base-dir "$PWD/build/dev-instance" --port 2881
+python3 tools/deploy/sdb.py wait-ready \
+  --base-dir "$PWD/build/dev-instance" --port 2881
 ```
 
-Read `mysql_port` from `tools/deploy/single.yaml`. When the generated port is `10000`, connect with either client:
+The helper starts seekdb directly. A new data directory initializes automatically. Pass repeated `--parameter key=value` options to `start` when you need server settings. `start` returns after spawning the process. `wait-ready` uses `mysql` to run `SELECT 1`. Use `wait-ready --client /path/to/mysql` if the client is outside your path.
+
+Connect to seekdb over TCP.
 
 ```bash
-mysql -h127.0.0.1 -P10000 -uroot
-./deps/3rd/u01/obclient/bin/obclient -h127.0.0.1 -P10000 -uroot -Doceanbase -A
+mysql --protocol=TCP -h127.0.0.1 -P2881 -uroot
 ```
 
-Use the actual generated port if it differs.
+To run in the foreground, including on Windows, invoke the binary directly with `--nodaemon --base-dir=<directory> --port=2881`. The Python instance helper currently supports Linux and macOS.
 
-## Stop and remove the local deployment
+## Stop or remove the local instance
+
+Stop the instance and keep its data:
 
 ```bash
-./tools/deploy/obd.sh destroy --rm -n single
+python3 tools/deploy/sdb.py stop --base-dir "$PWD/build/dev-instance"
 ```
 
-This command stops the local instance and removes the deployment data created by this example. Do not point it at data that must be retained.
+Run the same `start` and `wait-ready` commands to restart it. To stop it and delete this example's data instead:
+
+```bash
+python3 tools/deploy/sdb.py destroy --base-dir "$PWD/build/dev-instance"
+```
+
+`destroy` removes the entire managed instance directory. Only use it for disposable data. See [Running mysqltest](mysqltest.md) for SQL regression tests with a separate disposable instance.

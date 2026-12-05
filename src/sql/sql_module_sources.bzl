@@ -2,7 +2,12 @@
 
 OPTIMIZER_GROUP_NAMES = [
     "ob_sql_optimizer_0",
+    "ob_sql_optimizer_join_order",
+    "ob_sql_optimizer_operators",
+    "ob_sql_optimizer_log_plan",
     "ob_sql_optimizer_1",
+    "ob_sql_optimizer_cost",
+    "ob_sql_optimizer_utils",
     "ob_sql_optimizer_2",
     "ob_sql_optimizer_stat_0",
     "ob_sql_optimizer_stat_1",
@@ -12,12 +17,10 @@ PREPARE_SOURCES = [
     "src/sql/engine/prepare/ob_deallocate_executor.cpp",
     "src/sql/engine/prepare/ob_execute_executor.cpp",
     "src/sql/engine/prepare/ob_prepare_executor.cpp",
-    "src/sql/resolver/prepare/ob_deallocate_resolver.cpp",
     "src/sql/resolver/prepare/ob_deallocate_stmt.cpp",
-    "src/sql/resolver/prepare/ob_execute_resolver.cpp",
     "src/sql/resolver/prepare/ob_execute_stmt.cpp",
-    "src/sql/resolver/prepare/ob_prepare_resolver.cpp",
     "src/sql/resolver/prepare/ob_prepare_stmt.cpp",
+    "src/sql/resolver/prepare/prepared_command_resolver.cpp",
 ]
 
 def headers_outside(headers, prefixes):

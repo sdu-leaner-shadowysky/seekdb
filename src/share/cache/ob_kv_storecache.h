@@ -120,7 +120,7 @@ public:
   static int64_t default_max_cache_size() { return MAX_CACHE_SIZE; }
   int init(const int64_t bucket_num = DEFAULT_BUCKET_NUM,
            const int64_t max_cache_size = MAX_CACHE_SIZE,
-           const int64_t block_size = lib::ACHUNK_SIZE,
+           const int64_t block_size = ObKVCacheStore::DEFAULT_BLOCK_SIZE,
            const int64_t cache_wash_interval = 0,
            const ObKVCacheRuntimeOptions &runtime_options = ObKVCacheRuntimeOptions());
   void stop();
@@ -140,7 +140,6 @@ public:
   // wash memblock from cache synchronously
   virtual int sync_wash_mbs(const int64_t wash_size,
                             lib::ObICacheWasher::ObCacheMemBlock *&wash_blocks);
-  int get_cache_name(const int64_t cache_id, char *cache_name);
   OB_INLINE int64_t get_bucket_num() const { return map_.get_bucket_num(); }
   int64_t get_managed_used() const
   {

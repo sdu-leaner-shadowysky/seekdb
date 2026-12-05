@@ -195,6 +195,12 @@ class ObRecursiveUnionAllOp;
 REGISTER_OPERATOR(ObLogSet, PHY_RECURSIVE_UNION_ALL, ObRecursiveUnionAllSpec,
                   ObRecursiveUnionAllOp, NOINPUT, VECTORIZED_OP);
 
+class GraphFeedbackLoopSpec;
+class GraphFeedbackLoopOp;
+class GraphFeedbackLoopLogOp;
+REGISTER_OPERATOR(GraphFeedbackLoopLogOp, PHY_GRAPH_FEEDBACK_LOOP, GraphFeedbackLoopSpec,
+                  GraphFeedbackLoopOp, NOINPUT, VECTORIZED_OP);
+
 class ObLogTableScan;
 class ObFakeCTETableSpec;
 class ObFakeCTETableOp;
@@ -305,13 +311,6 @@ class ObPxMultiPartSSTableInsertSpec;
 class ObPxMultiPartSSTableInsertOp;
 class ObPxMultiPartSSTableInsertOpInput;
 REGISTER_OPERATOR(ObLogInsert, PHY_PX_MULTI_PART_SSTABLE_INSERT, ObPxMultiPartSSTableInsertSpec, ObPxMultiPartSSTableInsertOp, ObPxMultiPartSSTableInsertOpInput);
-
-class ObLogicalOperator;
-class ObTableRowStoreSpec;
-class ObTableRowStoreOp;
-class ObTableRowStoreOpInput;
-REGISTER_OPERATOR(ObLogicalOperator, PHY_TABLE_ROW_STORE, ObTableRowStoreSpec,
-                  ObTableRowStoreOp, ObTableRowStoreOpInput);
 
 class ObLogExprValues;
 class ObExprValuesSpec;

@@ -16,9 +16,11 @@
 
 #define USING_LOG_PREFIX SQL_EXE
 
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "lib/stat/ob_diagnostic_info_guard.h"
 #include "ob_cmd_executor.h"
+#include "sql/engine/cmd/graph_ddl_executor.h"
+#include "sql/resolver/ddl/graph_ddl_stmt.h"
 #include "query/ddl/ob_ddl_execution_guard.h"
 #include "share/ob_version_parser.h"
 #include "sql/resolver/ddl/ob_alter_table_stmt.h"
@@ -183,6 +185,11 @@ int ObCmdExecutor::execute(ObExecContext &ctx, ObICmd &cmd)
 
   if (OB_SUCC(ret)) {
     switch (cmd.get_cmd_type()) {
+      case stmt::T_CREATE_PROPERTY_GRAPH:
+      case stmt::T_DROP_PROPERTY_GRAPH: {
+        DEFINE_EXECUTE_CMD(GraphDDLStmt, GraphDDLExecutor);
+        break;
+      }
       case stmt::T_CREATE_VIEW: // fall through
       case stmt::T_CREATE_TABLE: {
         DEFINE_EXECUTE_CMD(ObCreateTableStmt, ObCreateTableExecutor);
@@ -393,10 +400,6 @@ int ObCmdExecutor::execute(ObExecContext &ctx, ObICmd &cmd)
         DEFINE_EXECUTE_CMD(ObAdminMergeStmt, ObAdminMergeExecutor);
         break;
       }
-      case stmt::T_REFRESH_MEMORY_STAT: {
-        DEFINE_EXECUTE_CMD(ObRefreshMemStatStmt, ObRefreshMemStatExecutor);
-        break;
-      }
       case stmt::T_REFRESH_IO_CALIBRATION: {
         DEFINE_EXECUTE_CMD(ObRefreshIOCalibraitonStmt, ObRefreshIOCalibraitonExecutor);
         break;
@@ -504,16 +507,7 @@ int ObCmdExecutor::execute(ObExecContext &ctx, ObICmd &cmd)
       }
       case stmt::T_SET_TABLE_COMMENT:
       case stmt::T_SET_COLUMN_COMMENT: {
-        ObAlterTableStmt &stmt = *(static_cast<ObAlterTableStmt*>(&cmd));
-        
-        bool is_parallel_ddl = true;
-        if (OB_FAIL(ObParallelDDLControlMode::is_parallel_ddl_enable(
-                           ObParallelDDLControlMode::SET_COMMENT, is_parallel_ddl))) {
-        } else if (!is_parallel_ddl) {
-          DEFINE_EXECUTE_CMD(ObAlterTableStmt, ObAlterTableExecutor);
-        } else {
-          DEFINE_EXECUTE_CMD(ObAlterTableStmt, ObCommentExecutor);
-        }
+        DEFINE_EXECUTE_CMD(ObAlterTableStmt, ObAlterTableExecutor);
         break;
       }
       case stmt::T_CREATE_ROLE: {

@@ -18,9 +18,7 @@
 #define STORAGE_BLOCKSSTABLE_OB_MACRO_BLOCK_H_
 
 #include "lib/compress/ob_compress_util.h"
-#include "lib/compress/ob_compressor.h"
-#include "lib/compress/ob_compressor_pool.h"
-#include "index_block/ob_index_block_util.h"
+#include "data_plane/blocksstable/ob_index_block_util.h"
 #include "ob_block_sstable_struct.h"
 #include "ob_data_buffer.h"
 #include "ob_imicro_block_writer.h"
@@ -51,9 +49,8 @@ public:
   int decompress(const char *in, const int64_t in_size, const int64_t uncomp_size,
       const char *&out, int64_t &out_size);
 private:
-  bool is_none_;
   int64_t micro_block_size_;
-  common::ObCompressor *compressor_;
+  common::ObCompressorType compressor_type_;
   storage::ObCompactionBufferWriter comp_buf_;
   storage::ObCompactionBufferWriter decomp_buf_;
 };
@@ -115,10 +112,6 @@ private:
   int reserve_header(const ObDataStoreDesc &spec, const int64_t &cur_macro_seq);
   int check_micro_block(const ObMicroBlockDesc &micro_block_desc) const;
   int write_macro_header();
-  int add_column_checksum(
-      const int64_t *to_add_checksum,
-      const int64_t column_cnt,
-      int64_t *column_checksum);
 private:
   OB_INLINE const char *get_micro_block_data_ptr() const { return data_.data() + data_base_offset_; }
   OB_INLINE int64_t get_micro_block_data_size() const { return data_.length() - data_base_offset_; }

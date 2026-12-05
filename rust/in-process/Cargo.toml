@@ -10,12 +10,6 @@ crate-type = ["rlib"]
 test = false
 
 [dependencies]
+file-io = { path = "../file-io" }
 cxx = "1"
 libc = "0.2"
-
-[build-dependencies]
-cbindgen = "=0.29.4"
-cxx-build = "1"
-
-[lints.clippy]
-missing_safety_doc = "allow"

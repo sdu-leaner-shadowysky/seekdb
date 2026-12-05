@@ -364,7 +364,7 @@ int ObDDLTabletMergeDagParamV2::init_slice_sstable_array(hash::ObHashSet<int64_t
   }
 
   if (OB_FAIL(ret)) {
-  } else if (OB_FAIL(merge_ctx->fifo_.init(ObMallocAllocator::get_instance(), OB_MALLOC_MIDDLE_BLOCK_SIZE,
+  } else if (OB_FAIL(merge_ctx->fifo_.init(lib::ObMallocAllocator::get_instance(), OB_MALLOC_MIDDLE_BLOCK_SIZE,
                                            ObMemAttr("ddl_tblt_prm")))) {
   }
   
@@ -394,4 +394,32 @@ int ObDDLTabletMergeDagParamV2::init_slice_sstable_array(hash::ObHashSet<int64_t
     merge_ctx->arena_.reset();
   }
   return ret;
+}
+
+int ObDDLMergeBucketLock::init()
+{
+  const int64_t bucket_count = 1007;
+  return hash_set_.create(bucket_count, ObMemAttr("DdlMrgBck"));
+}
+
+int ObDDLMergeBucketLock::lock(const ObTabletID &tablet_id)
+{
+  int ret = OB_SUCCESS;
+  if (!tablet_id.is_valid()) {
+    ret = OB_INVALID_ARGUMENT;
+  } else {
+    ObMutexGuard guard(mutex_);
+    if (OB_FAIL(hash_set_.set_refactored(tablet_id.id(), 0 /* overwrite */))) {
+      if (OB_HASH_EXIST == ret) {
+        ret = OB_EAGAIN;
+      }
+    }
+  }
+  return ret;
+}
+
+int ObDDLMergeBucketLock::unlock(const ObTabletID &tablet_id)
+{
+  ObMutexGuard guard(mutex_);
+  return hash_set_.erase_refactored(tablet_id.id());
 }

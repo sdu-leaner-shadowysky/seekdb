@@ -16,8 +16,9 @@
 
 #define USING_LOG_PREFIX SERVER
 
-#include "config_bridge.h"
-#include "nio.h"
+#include "rust/config.h"
+#include <inttypes.h>
+#include "rust/sql_nio.h"
 
 #include "obmp_stmt_execute.h"
 #include "lib/ob_running_mode.h"
@@ -55,15 +56,43 @@ namespace observer
 inline int ObPSAnalysisChecker::detection(const int64_t len)
 {
   int ret = OB_SUCCESS;
-  if (!need_check_) {
-  } else if (*pos_ + len > end_pos_) {
+  if (OB_ISNULL(pos_) || OB_ISNULL(*pos_) || OB_ISNULL(begin_pos_)
+      || OB_UNLIKELY(len < 0 || *pos_ < begin_pos_ || *pos_ > end_pos_
+                     || len > end_pos_ - *pos_)) {
     ret = OB_ERR_MALFORMED_PS_PACKET;
     LOG_USER_ERROR(OB_ERR_MALFORMED_PS_PACKET);
     LOG_ERROR("malformed ps data packet, please check the number and content of data packet parameters", K(ret), KP(pos_), KP(begin_pos_),
-    K(end_pos_ - begin_pos_), K(len), K(data_len_), K(remain_len()));
+    K(len), K(data_len_));
   }
   return ret;
 }
+
+namespace
+{
+int read_checked_length(const char *&data, uint64_t &length,
+                        ObPSAnalysisChecker *checker)
+{
+  int ret = OB_SUCCESS;
+  if (OB_NOT_NULL(checker) && OB_FAIL(checker->detection(1))) {
+  } else {
+    const uint8_t marker = static_cast<uint8_t>(*data);
+    const int64_t prefix_length = marker == 252 ? 3 : marker == 253 ? 4 : marker == 254 ? 9 : 1;
+    if (OB_NOT_NULL(checker) && OB_FAIL(checker->detection(prefix_length))) {
+    } else if (marker == 254) {
+      // The legacy get_length helper truncates this form to its low 32 bits.
+      // Decode the complete wire length before comparing it with the packet.
+      ++data;
+      uint32_t low = 0;
+      uint32_t high = 0;
+      ObMySQLUtil::get_uint4(data, low);
+      ObMySQLUtil::get_uint4(data, high);
+      length = (static_cast<uint64_t>(high) << 32) | low;
+    } else if (OB_FAIL(ObMySQLUtil::get_length(data, length))) {
+    }
+  }
+  return ret;
+}
+} // namespace
 
 void ObPsSessionInfoParamsCleaner::operator()(
     common::hash::HashMapPair<uint64_t, ObPsSessionInfo *> &entry) {
@@ -124,9 +153,7 @@ ObMPStmtExecute::ObMPStmtExecute(const share::ObGlobalContext &gctx)
       single_process_timestamp_(0),
       exec_start_timestamp_(0),
       exec_end_timestamp_(0),
-      prepare_packet_sent_(false),
-      params_num_(0),
-      curr_sql_idx_(0)
+      params_num_(0)
 {
   ctx_.exec_type_ = MpQuery;
 }
@@ -182,17 +209,6 @@ int ObMPStmtExecute::init_row_for_arraybinding(ObIAllocator &alloc, int64_t arra
     }
     arraybinding_row_->assign(obj, array_binding_row_num);
   }
-  return ret;
-}
-
-int ObMPStmtExecute::init_arraybinding_paramstore(ObIAllocator &alloc)
-{
-  int ret = OB_SUCCESS;
-  if (OB_ISNULL(arraybinding_params_
-      = static_cast<ParamStore*>(alloc.alloc(sizeof(ParamStore))))) {
-    ret = OB_ALLOCATE_MEMORY_FAILED;
-  }
-  OX (arraybinding_params_ = new(arraybinding_params_)ParamStore((ObWrapperAllocator(alloc))));
   return ret;
 }
 
@@ -465,7 +481,7 @@ int ObMPStmtExecute::save_exception_for_arraybinding(
   } else {
     errm_result = ob_errpkt_strerror(error_code);
     if (NULL == errm_result) {
-      errm_result = "OBE%ld: Message error_code not found; product=RDBMS; facility=ORA";
+      errm_result = "OBE%" PRId64 ": Message error_code not found; product=RDBMS; facility=ORA";
     }
     errm_length = strlen(errm_result);
   }
@@ -726,19 +742,6 @@ int ObMPStmtExecute::parse_request_param_value(ObIAllocator &alloc,
   return ret;
 }
 
-bool ObMPStmtExecute::is_contain_complex_element(const sql::ParamTypeArray &param_types) const
-{
-  bool b_ret = false;
-  for (int64_t i = 0; i < param_types.count(); i++) {
-    const obmysql::EMySQLFieldType field_type = param_types.at(i);
-    if (MYSQL_TYPE_COMPLEX == field_type) {
-      b_ret = true;
-      break;
-    }
-  }
-  return b_ret;
-}
-
 int ObMPStmtExecute::set_standard_timestamp_param(
     const EMySQLFieldType field_type, const uint16_t year, const uint8_t month,
     const uint8_t day, const uint8_t hour, const uint8_t minute,
@@ -847,7 +850,8 @@ int ObMPStmtExecute::set_standard_bytes_param(ObIAllocator &allocator,
       }
     } else if (MYSQL_TYPE_OB_RAW == type || MYSQL_TYPE_TINY_BLOB == type ||
                MYSQL_TYPE_MEDIUM_BLOB == type || MYSQL_TYPE_LONG_BLOB == type ||
-               MYSQL_TYPE_BLOB == type || MYSQL_TYPE_NEWDECIMAL == type ||
+               MYSQL_TYPE_BLOB == type || MYSQL_TYPE_DECIMAL == type ||
+               MYSQL_TYPE_NEWDECIMAL == type ||
                MYSQL_TYPE_ORA_BLOB == type) {
       if (OB_FAIL(ob_write_string(allocator, str, dst))) {
       }
@@ -857,9 +861,11 @@ int ObMPStmtExecute::set_standard_bytes_param(ObIAllocator &allocator,
   }
 
   if (OB_SUCC(ret)) {
-    if (MYSQL_TYPE_NEWDECIMAL == type) {
+    if (MYSQL_TYPE_DECIMAL == type || MYSQL_TYPE_NEWDECIMAL == type) {
       number::ObNumber number;
-      if (OB_FAIL(number.from(str.ptr(), str.length(), allocator))) {
+      // Connector/Python sends both plain and scientific Decimal text.
+      if (OB_FAIL(number.from_sci_opt(str.ptr(), str.length(), allocator,
+                                     nullptr, nullptr, true, true))) {
       } else {
         param.set_number(number);
       }
@@ -919,6 +925,7 @@ int ObMPStmtExecute::materialize_standard_long_data(
   switch (type) {
   case MYSQL_TYPE_VARCHAR:
   case MYSQL_TYPE_JSON:
+  case MYSQL_TYPE_DECIMAL:
   case MYSQL_TYPE_NEWDECIMAL:
   case MYSQL_TYPE_TINY_BLOB:
   case MYSQL_TYPE_MEDIUM_BLOB:
@@ -966,19 +973,19 @@ int ObMPStmtExecute::request_standard_params(ObSQLSessionInfo *session,
   handled = false;
   const int64_t param_count = ps_session_info.get_param_count();
   const int64_t tail_len = analysis_checker_.remain_len();
-  NioMysqlExecuteParamMeta *cached = NULL;
-  NioMysqlExecuteParam *parsed = NULL;
+  oceanbase::nio::NioMysqlExecuteParamMeta *cached = NULL;
+  oceanbase::nio::NioMysqlExecuteParam *parsed = NULL;
   uint8_t *long_data = NULL;
-  NioMysqlExecuteParseResult parse_result = {};
+  oceanbase::nio::NioMysqlExecuteParseResult parse_result = {};
   const ParamTypeArray &cached_types = ps_session_info.get_param_types();
   const ParamTypeFlagArray &cached_flags =
       ps_session_info.get_param_type_flags();
 
-  static_assert(sizeof(NioMysqlExecuteParamMeta) == 4,
+  static_assert(sizeof(oceanbase::nio::NioMysqlExecuteParamMeta) == 4,
                 "execute parameter meta ABI mismatch");
-  static_assert(sizeof(NioMysqlExecuteParam) == 40,
+  static_assert(sizeof(oceanbase::nio::NioMysqlExecuteParam) == 40,
                 "execute parameter descriptor ABI mismatch");
-  static_assert(sizeof(NioMysqlExecuteParseResult) == 8,
+  static_assert(sizeof(oceanbase::nio::NioMysqlExecuteParseResult) == 8,
                 "execute parse result ABI mismatch");
 
   if (OB_ISNULL(session) || param_count < 0 || tail_len < 0 ||
@@ -987,9 +994,9 @@ int ObMPStmtExecute::request_standard_params(ObSQLSessionInfo *session,
   } else if (param_count > INT64_MAX / static_cast<int64_t>(sizeof(*parsed))) {
     ret = OB_SIZE_OVERFLOW;
   } else if (param_count > 0 &&
-             (OB_ISNULL(parsed = static_cast<NioMysqlExecuteParam *>(
+             (OB_ISNULL(parsed = static_cast<oceanbase::nio::NioMysqlExecuteParam *>(
                             alloc.alloc(param_count * sizeof(*parsed)))) ||
-              OB_ISNULL(cached = static_cast<NioMysqlExecuteParamMeta *>(
+              OB_ISNULL(cached = static_cast<oceanbase::nio::NioMysqlExecuteParamMeta *>(
                             alloc.alloc(param_count * sizeof(*cached)))) ||
               OB_ISNULL(long_data = static_cast<uint8_t *>(
                             alloc.alloc(param_count))))) {
@@ -1013,25 +1020,25 @@ int ObMPStmtExecute::request_standard_params(ObSQLSessionInfo *session,
     }
   }
 
-  int parse_ret = NIO_MYSQL_EXECUTE_PARSE_INVALID_ARGUMENT;
+  int parse_ret = static_cast<int32_t>(oceanbase::nio::ExecuteStatus::InvalidArgument);
   if (OB_SUCC(ret)) {
     const int64_t cached_count = cached_types.count() == param_count &&
                                          cached_flags.count() == param_count
                                      ? param_count
                                      : 0;
-    parse_ret = nio_parse_mysql_execute_params(
+    parse_ret = oceanbase::nio::parse_mysql_execute_params(
         tail, tail_len, param_count, cached, cached_count, long_data,
         param_count, parsed, param_count, &parse_result);
-    if (NIO_MYSQL_EXECUTE_PARSE_UNSUPPORTED == parse_ret) {
+    if (static_cast<int32_t>(oceanbase::nio::ExecuteStatus::Unsupported) == parse_ret) {
       handled = false;
     } else {
       handled = true;
-      if (NIO_MYSQL_EXECUTE_PARSE_MALFORMED == parse_ret) {
+      if (static_cast<int32_t>(oceanbase::nio::ExecuteStatus::Malformed) == parse_ret) {
         ret = OB_ERR_MALFORMED_PS_PACKET;
         LOG_USER_ERROR(OB_ERR_MALFORMED_PS_PACKET);
-      } else if (NIO_MYSQL_EXECUTE_PARSE_CAPACITY == parse_ret) {
+      } else if (static_cast<int32_t>(oceanbase::nio::ExecuteStatus::Capacity) == parse_ret) {
         ret = OB_SIZE_OVERFLOW;
-      } else if (NIO_MYSQL_EXECUTE_PARSE_OK != parse_ret) {
+      } else if (static_cast<int32_t>(oceanbase::nio::ExecuteStatus::Ok) != parse_ret) {
         ret = OB_ERR_UNEXPECTED;
       }
       if (OB_FAIL(ret)) {
@@ -1051,11 +1058,11 @@ int ObMPStmtExecute::request_standard_params(ObSQLSessionInfo *session,
   ParamTypeArray new_types;
   ParamTypeFlagArray new_flags;
   for (int64_t i = 0; OB_SUCC(ret) && handled && i < param_count; ++i) {
-    const NioMysqlExecuteParam &desc = parsed[i];
+    const oceanbase::nio::NioMysqlExecuteParam &desc = parsed[i];
     const EMySQLFieldType mysql_type =
         static_cast<EMySQLFieldType>(desc.mysql_type);
     const bool is_unsigned =
-        0 != (desc.flags & NIO_MYSQL_EXECUTE_PARAM_UNSIGNED);
+        0 != (desc.flags & static_cast<uint8_t>(oceanbase::nio::ExecuteFlag::Unsigned));
     ObObjParam &param = params_->at(i);
     ObObjType ob_type = ObMaxType;
     param.reset();
@@ -1065,18 +1072,18 @@ int ObMPStmtExecute::request_standard_params(ObSQLSessionInfo *session,
     }
 
     if (OB_FAIL(ret)) {
-    } else if (NIO_MYSQL_EXECUTE_VALUE_NULL == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Null) == desc.kind) {
       param.set_null();
       if (ob_is_accuracy_length_valid_tc(ob_type)) {
         param.set_collation_type(cs_conn);
         param.set_collation_level(CS_LEVEL_COERCIBLE);
       }
-    } else if (NIO_MYSQL_EXECUTE_VALUE_LONG_DATA == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::LongData) == desc.kind) {
       if (OB_FAIL(materialize_standard_long_data(alloc, *session, mysql_type,
                                                  charset, cs_conn, i, param))) {
       }
-    } else if (NIO_MYSQL_EXECUTE_VALUE_I64 == desc.kind ||
-               NIO_MYSQL_EXECUTE_VALUE_U64 == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::I64) == desc.kind ||
+               static_cast<uint8_t>(oceanbase::nio::ExecuteKind::U64) == desc.kind) {
       const int64_t signed_value = static_cast<int64_t>(desc.value);
       switch (mysql_type) {
       case MYSQL_TYPE_TINY:
@@ -1103,23 +1110,23 @@ int ObMPStmtExecute::request_standard_params(ObSQLSessionInfo *session,
         ret = OB_ERR_ILLEGAL_TYPE;
         break;
       }
-    } else if (NIO_MYSQL_EXECUTE_VALUE_F32_BITS == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::F32Bits) == desc.kind) {
       const uint32_t bits = static_cast<uint32_t>(desc.value);
       float value = 0;
       MEMCPY(&value, &bits, sizeof(value));
       param.set_float(value);
-    } else if (NIO_MYSQL_EXECUTE_VALUE_F64_BITS == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::F64Bits) == desc.kind) {
       double value = 0;
       MEMCPY(&value, &desc.value, sizeof(value));
       param.set_double(value);
-    } else if (NIO_MYSQL_EXECUTE_VALUE_YEAR == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Year) == desc.kind) {
       uint8_t year = 0;
       if (OB_FAIL(ObTimeConverter::int_to_year(static_cast<int64_t>(desc.value),
                                                year))) {
       } else {
         param.set_year(year);
       }
-    } else if (NIO_MYSQL_EXECUTE_VALUE_BYTES == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Bytes) == desc.kind) {
       if (desc.value_off < 0 || desc.value_len < 0 ||
           desc.value_off > tail_len ||
           desc.value_len > tail_len - desc.value_off) {
@@ -1132,18 +1139,18 @@ int ObMPStmtExecute::request_standard_params(ObSQLSessionInfo *session,
                                              cs_conn, bytes, param))) {
         }
       }
-    } else if (NIO_MYSQL_EXECUTE_VALUE_DATE == desc.kind ||
-               NIO_MYSQL_EXECUTE_VALUE_DATETIME == desc.kind ||
-               NIO_MYSQL_EXECUTE_VALUE_TIMESTAMP == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Date) == desc.kind ||
+               static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Datetime) == desc.kind ||
+               static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Timestamp) == desc.kind) {
       if (OB_FAIL(set_standard_timestamp_param(
               mysql_type, desc.year, desc.month, desc.day, desc.hour,
               desc.minute, desc.second, desc.microseconds, 0 == desc.value_len,
               session->get_timezone_info(), param))) {
       }
-    } else if (NIO_MYSQL_EXECUTE_VALUE_TIME == desc.kind) {
+    } else if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Time) == desc.kind) {
       if (OB_FAIL(set_standard_time_param(
               desc.days, desc.hour, desc.minute, desc.second, desc.microseconds,
-              0 != (desc.flags & NIO_MYSQL_EXECUTE_PARAM_NEGATIVE),
+              0 != (desc.flags & static_cast<uint8_t>(oceanbase::nio::ExecuteFlag::Negative)),
               0 == desc.value_len, param))) {
       }
     } else {
@@ -1153,13 +1160,13 @@ int ObMPStmtExecute::request_standard_params(ObSQLSessionInfo *session,
     }
 
     if (OB_SUCC(ret)) {
-      if (NIO_MYSQL_EXECUTE_VALUE_NULL != desc.kind) {
+      if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Null) != desc.kind) {
         // Preserve the legacy binary-protocol parameter coercibility used by
         // expression type deduction and string comparison.
         param.set_collation_level(CS_LEVEL_COERCIBLE);
       }
       param.set_param_meta();
-      if (NIO_MYSQL_EXECUTE_VALUE_NULL != desc.kind) {
+      if (static_cast<uint8_t>(oceanbase::nio::ExecuteKind::Null) != desc.kind) {
         param.set_length(param.get_val_len());
       }
       if (1 == parse_result.new_params_bound_flag) {
@@ -1289,9 +1296,6 @@ int ObMPStmtExecute::request_params(ObSQLSessionInfo *session,
                   param_types, param_type_flags, param_type_infos))) {
           }
         }
-        if (OB_SUCC(ret) && is_contain_complex_element(param_types)) {
-          analysis_checker_.need_check_ = false;
-        }
       }
       if (OB_SUCC(ret) && is_arraybinding_) {
         OZ (check_param_type_for_arraybinding(param_type_infos));
@@ -1334,7 +1338,7 @@ int ObMPStmtExecute::decode_type_info(const char*& buf, TypeInfo &type_info)
   PS_DEFENSE_CHECK(1) // check first byte
   {
     uint64_t length = 0;
-    if (OB_FAIL(ObMySQLUtil::get_length(buf, length))) {
+    if (OB_FAIL(read_checked_length(buf, length, &analysis_checker_))) {
     } else {
       PS_DEFENSE_CHECK(length)
       {
@@ -1347,7 +1351,7 @@ int ObMPStmtExecute::decode_type_info(const char*& buf, TypeInfo &type_info)
   {
     uint64_t length = 0;
     if (OB_FAIL(ret)) {
-    } else if (OB_FAIL(ObMySQLUtil::get_length(buf, length))) {
+    } else if (OB_FAIL(read_checked_length(buf, length, &analysis_checker_))) {
     } else {
       PS_DEFENSE_CHECK(length)
       {
@@ -1360,7 +1364,7 @@ int ObMPStmtExecute::decode_type_info(const char*& buf, TypeInfo &type_info)
   {
     uint64_t version = 0;
     if (OB_FAIL(ret)) {
-    } else if (OB_FAIL(ObMySQLUtil::get_length(buf, version))) {
+    } else if (OB_FAIL(read_checked_length(buf, version, &analysis_checker_))) {
     }
   }
   return ret;
@@ -1390,7 +1394,6 @@ int ObMPStmtExecute::execute_response(ObSQLSessionInfo &session,
 {
   int ret = OB_SUCCESS;
   inner_stmt_id = OB_INVALID_ID;
-  ObIAllocator &alloc = CURRENT_CONTEXT->get_arena_allocator();
   ObPsCache *ps_cache = OB_ISNULL(get_observer_sql_engine())
       ? nullptr : &get_observer_sql_engine()->get_ps_cache();
   if (OB_ISNULL(ps_cache)) {
@@ -1618,7 +1621,6 @@ int ObMPStmtExecute::do_process(ObSQLSessionInfo &session,
       sqlstat_record.set_rows_processed(result.get_affected_rows() + result.get_return_rows());
       sqlstat_record.set_partition_cnt(result.get_exec_context().get_das_ctx().get_related_tablet_cnt());
       sqlstat_record.set_is_plan_cache_hit(ctx_.plan_cache_hit_);
-      ObString sql_id = ObString::make_string(ctx_.sql_id_);
       sqlstat_record.move_to_sqlstat_cache(result.get_session(),
                                                  get_observer_sql_engine()->get_plan_cache(),
                                                  get_observer_sql_engine()->get_plan_cache_access_service(),
@@ -1667,8 +1669,6 @@ int ObMPStmtExecute::do_process(ObSQLSessionInfo &session,
       clear_wb_content(session);
     }
 
-    bool need_retry = (THIS_THWORKER.need_retry()
-                       || RETRY_TYPE_NONE != retry_ctrl_.get_retry_type());
   }
   return ret;
 }
@@ -1698,9 +1698,7 @@ int ObMPStmtExecute::response_result(
       }
       async_resp_used = result.is_async_end_trans_submitted();
     } else {
-      int32_t iteration_count = OB_INVALID_COUNT;
-      ObSyncPlanDriver drv(gctx_, ctx_, session, retry_ctrl_, packet_sender_,
-                           iteration_count);
+      ObSyncPlanDriver drv(gctx_, ctx_, session, retry_ctrl_, packet_sender_);
       ret = drv.response_result(result);
     }
   } else {
@@ -1751,8 +1749,7 @@ OB_NOINLINE int ObMPStmtExecute::process_retry(ObSQLSessionInfo &session,
   param.set_mem_attr(ObModIds::OB_SQL_EXECUTOR, ObCtxIds::DEFAULT_CTX_ID)
     .set_properties(lib::USE_TL_PAGE_OPTIONAL)
     .set_page_size(!lib::is_mini_mode() ? OB_MALLOC_BIG_BLOCK_SIZE
-                                        : OB_MALLOC_MIDDLE_BLOCK_SIZE)
-    .set_ablock_size(lib::INTACT_MIDDLE_AOBJECT_SIZE);
+                                        : OB_MALLOC_MIDDLE_BLOCK_SIZE);
   CREATE_WITH_TEMP_CONTEXT(param) {
     ret = do_process(session,
                      param_store,
@@ -1826,7 +1823,6 @@ int ObMPStmtExecute::process_execute_stmt(const ObMultiStmtItem &multi_stmt_item
   // After executing setup_wb, all WARNINGS will be written to the WARNING BUFFER of the current session
   setup_wb(session);
   //============================ Note the lifecycle of these variables ================================
-  ObSMConnection *conn = get_conn();
   if (OB_FAIL(init_process_var(ctx_, multi_stmt_item, session))) {
   } else {
     //set session log_level.Must use ObThreadLogLevelUtils::clear() in pair
@@ -1845,7 +1841,6 @@ int ObMPStmtExecute::process_execute_stmt(const ObMultiStmtItem &multi_stmt_item
         ctx_.multi_stmt_item_.set_ps_mode(true);
         ctx_.multi_stmt_item_.set_ab_cnt(0);
         for (int64_t i = 0; OB_SUCC(ret) && i < arraybinding_size_; ++i) {
-          set_curr_sql_idx(i);
           OZ (construct_execute_param_for_arraybinding(i));
           OZ (do_process_single(session, params_, has_more_result, force_sync_resp, async_resp_used));
           if (OB_FAIL(ret)) {
@@ -1922,12 +1917,7 @@ int ObMPStmtExecute::process()
     int64_t database_schema_version = 0;
     THIS_WORKER.set_session(sess);
     ObSQLSessionInfo::LockGuard lock_guard(session.get_query_lock());
-    SQL_INFO_GUARD(ctx_.cur_sql_, ObString(ctx_.sql_id_));
     session.set_current_trace_id(ObCurTraceId::get_trace_id());
-    session.get_raw_audit_record().request_memory_used_ = 0;
-    observer::ObProcessMallocCallback pmcb(0,
-          session.get_raw_audit_record().request_memory_used_);
-    lib::ObMallocCallbackGuard guard(pmcb);
     session.set_thread_id(GETTID());
     const ObMySQLRawPacket &pkt = reinterpret_cast<const ObMySQLRawPacket&>(req_->get_packet());
     int64_t packet_len = pkt.get_clen();
@@ -2175,6 +2165,7 @@ int ObMPStmtExecute::parse_basic_param_value(ObIAllocator &allocator,
     case MYSQL_TYPE_STRING:
     case MYSQL_TYPE_VARCHAR:
     case MYSQL_TYPE_VAR_STRING:
+    case MYSQL_TYPE_DECIMAL:
     case MYSQL_TYPE_NEWDECIMAL:
     case MYSQL_TYPE_ORA_BLOB:
     case MYSQL_TYPE_ORA_CLOB:
@@ -2186,8 +2177,7 @@ int ObMPStmtExecute::parse_basic_param_value(ObIAllocator &allocator,
       ObCollationType cur_cs_type = ObCharset::get_default_collation(charset);
       PS_STATIC_DEFENSE_CHECK(checker, 1)
       {
-        // check first byte of `length` field and trust the encoder reguarding the remaining bytes.
-        if (OB_FAIL(ObMySQLUtil::get_length(data, length))) {
+        if (OB_FAIL(read_checked_length(data, length, checker))) {
         }
         PS_STATIC_DEFENSE_CHECK(checker, length)
         {
@@ -2227,9 +2217,10 @@ int ObMPStmtExecute::parse_basic_param_value(ObIAllocator &allocator,
         } else if (OB_FAIL(ob_write_string(allocator, str, dst))) {
         }
         if (OB_SUCC(ret)) {
-          if (MYSQL_TYPE_NEWDECIMAL == type) {
+          if (MYSQL_TYPE_DECIMAL == type || MYSQL_TYPE_NEWDECIMAL == type) {
             number::ObNumber nb;
-            if (OB_FAIL(nb.from(str.ptr(), length, allocator))) {
+            if (OB_FAIL(nb.from_sci_opt(str.ptr(), length, allocator,
+                                       nullptr, nullptr, true, true))) {
             } else {
               param.set_number(nb);
             }
@@ -2367,7 +2358,7 @@ int ObMPStmtExecute::parse_param_value(ObIAllocator &allocator,
         // 1. read count
         PS_DEFENSE_CHECK(1)
         {
-          if (OB_FAIL(ObMySQLUtil::get_length(data, count))) {
+          if (OB_FAIL(read_checked_length(data, count, &analysis_checker_))) {
           }
         }
         // 2. make null map
@@ -2480,7 +2471,6 @@ int ObMPStmtExecute::copy_or_convert_str(common::ObIAllocator &allocator,
     int64_t maxmb_len = 0;
     OZ(ObCharset::get_mbmaxlen_by_coll(dst_type, maxmb_len));
     const int64_t len = maxmb_len * src.length() + 1 + extra_buf_len;
-    uint32_t res_len = 0;
     if (OB_SUCC(ret)) {
       char *buf = static_cast<char *>(allocator.alloc(len));
       if (NULL == buf) {
@@ -2753,8 +2743,7 @@ int ObMPStmtExecute::parse_mysql_time_value(const char *&data, ObObj &param, ObP
 int ObMPStmtExecute::response_query_header(ObSQLSessionInfo &session, pl::ObPLServerCursorInfo &cursor)
 {
   int ret = OB_SUCCESS;
-  ObSyncPlanDriver drv(gctx_, ctx_, session, retry_ctrl_, packet_sender_,
-                       OB_INVALID_COUNT);
+  ObSyncPlanDriver drv(gctx_, ctx_, session, retry_ctrl_, packet_sender_);
   if (0 == cursor.get_field_columns().count()) {
     // SELECT * INTO OUTFILE return null field, and only response ok packet
     ObOKPParam ok_param;

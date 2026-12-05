@@ -17,8 +17,13 @@
 #define USING_LOG_PREFIX LIB
 
 #include "utility.h"
+#include <inttypes.h>
 #include "lib/utility/ob_printf.h"
-#include "dirent.h"
+#include "lib/alloc/alloc_func.h"
+#ifndef __EMSCRIPTEN__
+#include "rust/crypto.h"
+#include <limits>
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #elif defined(__ANDROID__)
@@ -38,7 +43,7 @@
 #include <process.h>
 #endif
 #include "lib/utility/ob_platform_utils.h"  // Platform compatibility layer
-#include "lib/file/file_directory_utils.h"
+#include "lib/file/path_operations.h"
 #include "lib/string/ob_sql_string.h"
 
 namespace oceanbase
@@ -435,6 +440,11 @@ void hex_dump(const void *data, const int32_t size,
   char addrstr[10] = {0};
   char hexstr[ 16 * 3 + 5] = {0};
   char charstr[16 * 1 + 5] = {0};
+#ifdef _WIN32
+  const int64_t cur_thread_id = static_cast<int64_t>(GetCurrentThreadId());
+#else
+  const int64_t cur_thread_id = static_cast<int64_t>(reinterpret_cast<uintptr_t>(pthread_self()));
+#endif
 
   for (n = 1; n <= size; n++) {
     if (n % 16 == 1) {
@@ -463,11 +473,11 @@ void hex_dump(const void *data, const int32_t size,
     if (n % 16 == 0) {
       /* line completed */
       if (char_type)
-        _OB_NUM_LEVEL_LOG(log_level, OB_SUCCESS, "[%ld] [%4.4s]   %-50.50s  %s\n",
-                          pthread_self(), addrstr, hexstr, charstr);
+        _OB_NUM_LEVEL_LOG(log_level, OB_SUCCESS, "[%" PRId64 "] [%4.4s]   %-50.50s  %s\n",
+                          cur_thread_id, addrstr, hexstr, charstr);
       else
-        _OB_NUM_LEVEL_LOG(log_level, OB_SUCCESS, "[%ld] [%4.4s]   %-50.50s\n",
-                          pthread_self(), addrstr, hexstr);
+        _OB_NUM_LEVEL_LOG(log_level, OB_SUCCESS, "[%" PRId64 "] [%4.4s]   %-50.50s\n",
+                          cur_thread_id, addrstr, hexstr);
       hexstr[0] = 0;
       charstr[0] = 0;
     } else if (n % 8 == 0) {
@@ -481,11 +491,11 @@ void hex_dump(const void *data, const int32_t size,
   if (strlen(hexstr) > 0) {
     /* print rest of buffer if not empty */
     if (char_type)
-      _OB_NUM_LEVEL_LOG(log_level, OB_SUCCESS, "[%ld] [%4.4s]   %-50.50s  %s\n",
-                        pthread_self(), addrstr, hexstr, charstr);
+      _OB_NUM_LEVEL_LOG(log_level, OB_SUCCESS, "[%" PRId64 "] [%4.4s]   %-50.50s  %s\n",
+                        cur_thread_id, addrstr, hexstr, charstr);
     else
-      _OB_NUM_LEVEL_LOG(log_level, OB_SUCCESS, "[%ld] [%4.4s]   %-50.50s\n",
-                        pthread_self(), addrstr, hexstr);
+      _OB_NUM_LEVEL_LOG(log_level, OB_SUCCESS, "[%" PRId64 "] [%4.4s]   %-50.50s\n",
+                        cur_thread_id, addrstr, hexstr);
   }
 }
 int32_t parse_string_to_int_array(const char *line,
@@ -764,7 +774,7 @@ const char *time2str(const int64_t time_us, char *buf, const int64_t buf_len, co
       if (pos > 0) {
         // 25 = 1(.) + 6(cur_second_time_u) + 1(' ') + 16(time_us) + 1('\0')
         if (pos <= buf_len - 25) {
-          IGNORE_RETURN snprintf(buf + pos, buf_len - pos, ".%ld %ld", cur_second_time_us, time_us);
+          IGNORE_RETURN snprintf(buf + pos, buf_len - pos, ".%" PRId64 " %" PRId64, cur_second_time_us, time_us);
         }
       } else {
         buf[0] = '\0';
@@ -793,7 +803,7 @@ int mem_chunk_serialize(char *buf, int64_t len, int64_t &pos, const char *data, 
   if (NULL == buf || len <= 0 || pos < 0 || pos > len || NULL == data || 0 > data_len) {
     err = OB_INVALID_ARGUMENT;
   } else if (OB_SUCCESS != (err = serialization::encode_i64(buf, len, tmp_pos, data_len))) {
-    _OB_LOG_RET(ERROR, err, "encode_i64(buf=%p, len=%ld, pos=%ld, i=%ld)=>%d", buf, len, tmp_pos, data_len,
+    _OB_LOG_RET(ERROR, err, "encode_i64(buf=%p, len=%" PRId64 ", pos=%" PRId64 ", i=%" PRId64 ")=>%d", buf, len, tmp_pos, data_len,
             err);
   } else if (tmp_pos + data_len > len) {
     err = OB_SERIALIZE_ERROR;
@@ -813,7 +823,7 @@ int mem_chunk_deserialize(const char *buf, int64_t len, int64_t &pos, char *data
   if (NULL == buf || len <= 0 || pos < 0 || pos > len || NULL == data || data_len < 0) {
     err = OB_INVALID_ARGUMENT;
   } else if (OB_SUCCESS != (err = serialization::decode_i64(buf, len, tmp_pos, &real_len))) {
-    _OB_LOG_RET(ERROR, err, "decode_i64(buf=%p, len=%ld, pos=%ld, i=%ld)=>%d", buf, len, tmp_pos, real_len,
+    _OB_LOG_RET(ERROR, err, "decode_i64(buf=%p, len=%" PRId64 ", pos=%" PRId64 ", i=%" PRId64 ")=>%d", buf, len, tmp_pos, real_len,
             err);
   } else if (real_len > data_len || tmp_pos + real_len > len) {
     err = OB_DESERIALIZE_ERROR;
@@ -873,7 +883,7 @@ int replace_str(char *src_str, const int64_t src_str_buf_size,
 
   if (NULL == src_str || src_str_buf_size <= 0
       || NULL == match_str || NULL == replace_str) {
-    _OB_LOG(WARN, "invalid param, src_str=%p, src_str_buf_size=%ld, "
+    _OB_LOG(WARN, "invalid param, src_str=%p, src_str_buf_size=%" PRId64 ", "
             "match_str=%p, replace_str=%p",
             src_str, src_str_buf_size, match_str, replace_str);
     ret = OB_ERROR;
@@ -885,8 +895,8 @@ int replace_str(char *src_str, const int64_t src_str_buf_size,
           + strlen(find_pos + match_str_len);
       if (str_len >= OB_MAX_REPLACE_STR_LENGTH
           || str_len >= src_str_buf_size) {
-        _OB_LOG(WARN, "str after replace is too large, new_size=%ld, "
-                "new_buf_size=%ld, src_str_buf_size=%ld",
+        _OB_LOG(WARN, "str after replace is too large, new_size=%" PRId64 ", "
+                "new_buf_size=%" PRId64 ", src_str_buf_size=%" PRId64 "",
                 str_len, OB_MAX_REPLACE_STR_LENGTH, src_str_buf_size);
         ret = OB_ERROR;
         break;
@@ -928,7 +938,7 @@ int get_ethernet_speed(const ObString &devname, int64_t &speed)
     _OB_LOG(WARN, "empty devname");
   } else {
     IGNORE_RETURN snprintf(path, sizeof(path), "/sys/class/net/%.*s", devname.length(), devname.ptr());
-    if (OB_SUCCESS != (ret = FileDirectoryUtils::is_exists(path, exist)) || !exist) {
+    if (OB_SUCCESS != (ret = path_operations::is_exists(path, exist)) || !exist) {
       if (dev_file_exist) {
       _OB_LOG(WARN, "path %s not exist", path);
        dev_file_exist = 0;
@@ -943,7 +953,7 @@ int get_ethernet_speed(const ObString &devname, int64_t &speed)
     ObString str;
     IGNORE_RETURN snprintf(path, sizeof(path), "/sys/class/net/%.*s/bonding/",
                            devname.length(), devname.ptr());
-    if (OB_SUCCESS != (ret = FileDirectoryUtils::is_exists(path, exist))) {
+    if (OB_SUCCESS != (ret = path_operations::is_exists(path, exist))) {
     } else if (exist) {
       IGNORE_RETURN snprintf(path, sizeof(path), "/sys/class/net/%.*s/bonding/slaves",
                              devname.length(), devname.ptr());
@@ -1702,7 +1712,7 @@ int64_t ObTimeGuard::to_string(char *buf, const int64_t buf_len) const
   } else {
     int64_t i = 0;
 
-    ret = databuff_printf(buf, buf_len, pos, "time guard '%s' cost too much time, used=%ld%s",
+    ret = databuff_printf(buf, buf_len, pos, "time guard '%s' cost too much time, used=%" PRId64 "%s",
         owner_, common::ObTimeUtility::fast_current_time() - start_ts_,
         click_count_ > 0 ? ", time_dist: " : "");
 
@@ -1956,18 +1966,6 @@ int ObInOutBandwidthThrottle::get_rate(int64_t &rate)
   return ret;
 }
 
-int ObInOutBandwidthThrottle::limit_in_and_sleep(
-    const int64_t bytes, const int64_t last_active_time, const int64_t max_idle_time)
-{
-  int ret = OB_SUCCESS;
-  int64_t sleep_us = 0;
-
-  if (OB_FAIL(in_throttle_.limit_and_sleep(bytes, last_active_time, max_idle_time, sleep_us))) {
-  }
-
-  return ret;
-}
-
 int ObInOutBandwidthThrottle::limit_out_and_sleep(
     const int64_t bytes, const int64_t last_active_time, const int64_t max_idle_time, int64_t *need_sleep_us)
 {
@@ -2060,22 +2058,6 @@ int long_to_str10(int64_t val,char *dst, const int64_t buf_len, const bool is_si
     if (*(dst + length) != 0) {
       ret = OB_SIZE_OVERFLOW;
     }
-  }
-  return ret;
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
-
-bool ez2ob_addr(ObAddr &addr, easy_addr_t& ez)
-{
-  bool ret = false;
-  addr.reset();
-  if (AF_INET == ez.family && !(ret = addr.set_ipv4_addr(ntohl(ez.u.addr), ntohs(ez.port)))) {
-    LIB_LOG(WARN, "fail to set ipv4 addr", K(addr));
-  } else if (AF_INET6 == ez.family && !(ret = addr.set_ipv6_addr(ez.u.addr6, ntohs(ez.port)))) {
-    LIB_LOG(WARN, "fail to set ipv6 addr", K(addr));
-  } else if (AF_UNIX == ez.family && !(ret = addr.set_unix_addr(ez.u.unix_path))) {
-    LIB_LOG(WARN, "fail to set unix addr", K(addr));
   }
   return ret;
 }
@@ -2224,7 +2206,7 @@ int is_dir_empty(const char *dirname, bool &is_empty)
     ret = OB_INVALID_ARGUMENT;
   } else {
     is_empty = true;
-    DIR *dir = opendir(dirname);
+    common::ObPlatformDir *dir = common::ob_opendir_utf8(dirname);
     if (NULL == dir) {
       if (ENOENT == errno) {
         is_empty = true;
@@ -2233,33 +2215,21 @@ int is_dir_empty(const char *dirname, bool &is_empty)
         LIB_LOG(ERROR, "opendir failed", K(ret), K(errno), KP(dirname));
       }
     } else {
-      while (OB_SUCC(ret)) {
-        struct dirent entry;
-        struct dirent *pentry = &entry;
-        memset(&entry, 0, sizeof(struct dirent));
-        if (0 != readdir_r(dir, pentry, &pentry)) {
-          ret = OB_IO_ERROR;
-          LIB_LOG(WARN, "readdir_r failed", K(ret), K(errno), KP(dirname));
-        } else if (NULL == pentry) {
-          ret = OB_ITER_END;
-        } else if (strcmp(".", pentry->d_name) == 0
-            || strcmp("..", pentry->d_name) == 0) {
-          continue;
-        } else {
+      common::ObPlatformDirEntry entry;
+      int read_ret = 0;
+      while (OB_SUCC(ret) && true == is_empty
+             && 1 == (read_ret = common::ob_readdir_entry_utf8(dir, entry))) {
+        if (0 != strcmp(".", entry.name) && 0 != strcmp("..", entry.name)) {
           is_empty = false;
-          break;
         }
       }
-
-      if (OB_ITER_END == ret) {
-        ret = OB_SUCCESS;
+      if (OB_SUCC(ret) && read_ret < 0) {
+        ret = OB_IO_ERROR;
+        LIB_LOG(WARN, "readdir failed", K(ret), K(errno), KP(dirname));
       }
-
-      if (0 != closedir(dir)) {
+      if (0 != common::ob_closedir_utf8(dir)) {
         ret = OB_IO_ERROR;
         LIB_LOG(ERROR, "closedir failed", K(ret), K(errno), KP(dirname));
-      } else {
-        dir = NULL;
       }
     }
   }
@@ -2281,7 +2251,7 @@ static int64_t get_cpu_cache_size(int sysconf_name, const char *sysfs_path, int6
     FILE *file = nullptr;
     file = fopen(sysfs_path, "r");
     if (file) {
-      fscanf(file, "%ld", &cache_size);
+      fscanf(file, "%" PRId64 "", &cache_size);
       fclose(file);
       cache_size *= 1024;
     }
@@ -2368,40 +2338,20 @@ int extract_cert_expired_time(const char* cert, const int64_t cert_len, int64_t 
   return OB_NOT_SUPPORTED;
 #else
   int ret = OB_SUCCESS;
-  STACK_OF(X509_INFO)  *chain = NULL;
-  BIO *cbio = NULL;
-  if (OB_ISNULL(cert)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (OB_ISNULL(cbio = BIO_new_mem_buf((void*)cert, cert_len))) {
-    ret = OB_ALLOCATE_MEMORY_FAILED;
-  } else if (OB_ISNULL(chain = PEM_X509_INFO_read_bio(cbio, NULL, NULL, NULL))) {
+  if (OB_ISNULL(cert) || cert_len < 0) {
     ret = OB_INVALID_ARGUMENT;
   } else {
-    ASN1_TIME *notAfter = NULL;
-    X509_INFO *x509_info = NULL;
-    if (OB_ISNULL(x509_info = sk_X509_INFO_value(chain, 0))) {
-      ret = OB_INVALID_ARGUMENT;
-    } else if (OB_ISNULL((notAfter = X509_get_notAfter(x509_info->x509)))) {
+    const auto expiry = crypto::certificate_expiry(
+        rust::Slice<const uint8_t>(reinterpret_cast<const uint8_t *>(cert), cert_len));
+    if (crypto::Code::Allocation == expiry.result.code) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else if (crypto::Code::Ok != expiry.result.code ||
+               expiry.unix_seconds > std::numeric_limits<int64_t>::max() / 1000000 ||
+               expiry.unix_seconds < std::numeric_limits<int64_t>::min() / 1000000) {
       ret = OB_INVALID_ARGUMENT;
     } else {
-      struct tm tm1;
-      memset (&tm1, 0, sizeof (tm1));
-      tm1.tm_year = (notAfter->data[ 0] - '0') * 10 + (notAfter->data[ 1] - '0') + 100;
-      tm1.tm_mon  = (notAfter->data[ 2] - '0') * 10 + (notAfter->data[ 3] - '0') - 1;
-      tm1.tm_mday = (notAfter->data[ 4] - '0') * 10 + (notAfter->data[ 5] - '0');
-      tm1.tm_hour = (notAfter->data[ 6] - '0') * 10 + (notAfter->data[ 7] - '0');
-      tm1.tm_min  = (notAfter->data[ 8] - '0') * 10 + (notAfter->data[ 9] - '0');
-      tm1.tm_sec  = (notAfter->data[10] - '0') * 10 + (notAfter->data[11] - '0');
-      time_t expired_time_t = mktime(&tm1);
-      expired_time_t += (int)(mktime(localtime(&expired_time_t)) - mktime(gmtime(&expired_time_t)));
-      expired_time = expired_time_t * 1000000;
+      expired_time = expiry.unix_seconds * 1000000;
     }
-  }
-  if (NULL != cbio) {
-    BIO_free(cbio);
-  }
-  if (NULL != chain) {
-    sk_X509_INFO_pop_free(chain, X509_INFO_free);
   }
   return ret;
 #endif
@@ -2519,7 +2469,7 @@ int read_one_int(const char *file_name, int64_t &value)
   int ret = OB_SUCCESS;
   FILE *fp = fopen(file_name, "r");
   if (fp != nullptr) {
-    if (1 != fscanf(fp, "%ld", &value)) {
+    if (1 != fscanf(fp, "%" PRId64 "", &value)) {
       ret = OB_IO_ERROR;
       LOG_ERROR("Failed to read integer from file", K(ret));
     }

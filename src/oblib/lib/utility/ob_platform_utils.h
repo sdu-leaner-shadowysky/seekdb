@@ -43,7 +43,12 @@ typedef int mode_t;
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#ifndef _WIN32
 #include <pthread.h>
+#else
+#include <atomic>
+#include <errno.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -149,6 +154,70 @@ typedef pthread_mutex_t pthread_spinlock_t;
 #ifndef PTHREAD_PROCESS_PRIVATE
 #define PTHREAD_PROCESS_PRIVATE 0
 #endif
+#endif
+
+#elif defined(_WIN32)
+
+class ob_pthread_spinlock_t
+{
+public:
+  ob_pthread_spinlock_t() : locked_(false) {}
+  int lock()
+  {
+    bool expected = false;
+    while (!locked_.compare_exchange_strong(expected, true,
+            std::memory_order_acquire, std::memory_order_relaxed)) {
+      expected = false;
+      while (locked_.load(std::memory_order_relaxed)) {
+      }
+    }
+    return 0;
+  }
+  int trylock()
+  {
+    bool expected = false;
+    return locked_.compare_exchange_strong(expected, true,
+               std::memory_order_acquire, std::memory_order_relaxed) ? 0 : EBUSY;
+  }
+  void unlock()
+  {
+    locked_.store(false, std::memory_order_release);
+  }
+private:
+  std::atomic<bool> locked_;
+};
+
+inline int ob_pthread_spin_init(ob_pthread_spinlock_t *lock, int pshared)
+{
+  (void)pshared;
+  (void)lock;
+  return 0;
+}
+
+inline int ob_pthread_spin_lock(ob_pthread_spinlock_t *lock)
+{
+  return lock->lock();
+}
+
+inline int ob_pthread_spin_trylock(ob_pthread_spinlock_t *lock)
+{
+  return lock->trylock();
+}
+
+inline int ob_pthread_spin_unlock(ob_pthread_spinlock_t *lock)
+{
+  lock->unlock();
+  return 0;
+}
+
+inline int ob_pthread_spin_destroy(ob_pthread_spinlock_t *lock)
+{
+  (void)lock;
+  return 0;
+}
+
+#ifndef PTHREAD_PROCESS_PRIVATE
+#define PTHREAD_PROCESS_PRIVATE 0
 #endif
 
 #else // __linux__
@@ -270,38 +339,6 @@ inline int ob_socket_cloexec(int domain, int type, int protocol)
 // Section 5: Thread Name Operations
 // ============================================================================
 
-// Get current thread name (platform-independent)
-#ifdef __EMSCRIPTEN__
-inline char *wasm_thread_name()
-{
-  // musl declares pthread_[gs]etname_np, but Emscripten does not implement
-  // them. Keep the POSIX-sized name in TLS for seekdb's diagnostic callers.
-  static thread_local char name[16] = {};
-  return name;
-}
-#endif
-
-inline int ob_get_thread_name(char *name, size_t len)
-{
-  if (name == nullptr || len == 0) {
-    return -1;
-  }
-#ifdef _WIN32
-  // Windows doesn't have a direct equivalent, return empty string
-  name[0] = '\0';
-  return 0;
-#elif defined(__EMSCRIPTEN__)
-  const size_t size = strlen(wasm_thread_name()) + 1;
-  if (len < size) { return ERANGE; }
-  memcpy(name, wasm_thread_name(), size);
-  return 0;
-#elif defined(__APPLE__)
-  return pthread_getname_np(pthread_self(), name, len);
-#else
-  return prctl(PR_GET_NAME, name);
-#endif
-}
-
 // Set current thread name (platform-independent)
 inline int ob_set_thread_name(const char *name)
 {
@@ -317,7 +354,6 @@ inline int ob_set_thread_name(const char *name)
 #elif defined(__EMSCRIPTEN__)
   const size_t size = strlen(name) + 1;
   if (size > 16) { return ERANGE; }
-  memcpy(wasm_thread_name(), name, size);
   emscripten_set_thread_name(pthread_self(), name);
   return 0;
 #else
@@ -363,6 +399,9 @@ inline int64_t ob_get_total_memory()
 // Returns -1 if unable to determine
 // Note: On macOS this function requires mach APIs, implemented in ob_platform_utils.cpp
 int64_t ob_get_available_memory();
+
+// Sleep for at least the requested duration, subject to platform scheduling granularity.
+void ob_usleep(uint32_t usec);
 
 // ============================================================================
 // Section 7: Thread Priority / QoS
@@ -412,6 +451,7 @@ inline int ob_set_thread_qos(ObThreadQoS qos)
 }
 
 // Set pthread attribute QoS for new thread creation
+#ifndef _WIN32
 inline int ob_pthread_attr_set_qos(pthread_attr_t *attr, ObThreadQoS qos)
 {
 #ifdef __APPLE__
@@ -443,6 +483,7 @@ inline int ob_pthread_attr_set_qos(pthread_attr_t *attr, ObThreadQoS qos)
   return 0;
 #endif
 }
+#endif
 
 // ============================================================================
 // Section 8: Process Information

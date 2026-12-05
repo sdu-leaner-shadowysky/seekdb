@@ -15,7 +15,7 @@
  */
 #define USING_LOG_PREFIX STORAGE
 
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_local_storage_meta_service.h"
 #include "storage/meta_store/storage_meta_service.h"
 
@@ -24,20 +24,21 @@ namespace oceanbase
 namespace storage
 {
 
-int ObLocalStorageMetaService::server_module_init(ObLocalStorageMetaService *&meta_service)
+int ObLocalStorageMetaService::server_module_init(ObLocalStorageMetaService *&meta_service, storage_io::BlockOwner &blocks)
 {
-  return meta_service->init();
+  return meta_service->init(blocks);
 }
 
-int ObLocalStorageMetaService::init()
+int ObLocalStorageMetaService::init(storage_io::BlockOwner &blocks)
 {
   int ret = OB_SUCCESS;
 
   if (OB_UNLIKELY(is_inited_)) {
     ret = OB_INIT_TWICE;
-  } else if (OB_FAIL(object_rwriter_.init())) {
-  } else if (OB_FAIL(object_raw_rwriter_.init())) {
+  } else if (OB_FAIL(object_rwriter_.init(blocks))) {
+  } else if (OB_FAIL(object_raw_rwriter_.init(blocks))) {
   } else {
+    blocks_ = &blocks;
     is_inited_ = true;
   }
   return ret;
@@ -48,6 +49,7 @@ void ObLocalStorageMetaService::destroy()
   object_rwriter_.reset();
   object_raw_rwriter_.reset();
 
+  blocks_ = nullptr;
   is_inited_ = false;
 }
 
@@ -61,12 +63,13 @@ int ObLocalStorageMetaService::read_from_disk(
     return STORAGE_META_SERVICE.read_empty_shell(addr, allocator, buf, buf_len);
   }
   int ret = OB_SUCCESS;
-  ObObjectReadHandle read_handle(allocator);
+  ObObjectReadHandle read_handle;
   ObObjectReadInfo read_info;
-  read_info.io_desc_.set_wait_event(ObWaitEventIds::DB_FILE_DATA_READ);
   read_info.io_timeout_ms_ = config::_data_storage_io_timeout() / 1000;
   read_info.addr_ = addr;
-  if (OB_FAIL(ObObjectReaderWriter::async_read(read_info, read_handle))) {
+  if (IS_NOT_INIT) {
+    ret = OB_NOT_INIT;
+  } else if (OB_FAIL(ObObjectReaderWriter::async_read(*blocks_, read_info, read_handle))) {
   } else if (OB_FAIL(read_handle.wait())) {
   } else if (OB_FAIL(read_handle.get_data(allocator, buf, buf_len))) {
   }

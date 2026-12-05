@@ -15,6 +15,7 @@
  */
 
 #define USING_LOG_PREFIX SQL_ENG
+#include "sql/engine/expr/cast_type_descriptor.h"
 #include "ob_aggregate_processor.h"
 #include "share/ob_lob_access_utils.h"
 #include "sql/engine/expr/ob_expr_add.h"
@@ -24,11 +25,12 @@
 #include "sql/engine/expr/ob_expr_json_func_helper.h"
 #include "sql/engine/aggregate/ob_aggregate_util.h"
 #include "sql/engine/basic/ob_material_op_impl.h"
+#include "sql/engine/ob_sql_workarea_allocator.h"
 #include "sql/engine/expr/ob_array_expr_utils.h"
 #include "sql/optimizer/stat/ob_hybrid_hist_estimator.h"
 #include "sql/optimizer/stat/ob_dbms_stats_utils.h"
 #include "sql/engine/expr/ob_expr_sys_op_opnsize.h"
-#include "common/xml/ob_binary_aggregate.h"
+#include "common/json_type/json_builder.h"
 #include "sql/engine/expr/ob_expr_xml_func_helper.h"
 #include "sql/pl/ob_pl.h"
 
@@ -133,6 +135,75 @@ namespace sql
 OB_SERIALIZE_MEMBER(HashRollupRTInfo, rollup_grouping_id_, expand_exprs_, gby_exprs_, dup_expr_pairs_);
 
 
+ObAggrInfoExtra::ObAggrInfoExtra(ObIAllocator *alloc)
+  : pl_agg_udf_type_id_(OB_INVALID_ID)
+{
+  distinct_collations_.set_allocator(alloc);
+  distinct_cmp_funcs_.set_allocator(alloc);
+  distinct_hash_funcs_.set_allocator(alloc);
+  sort_collations_.set_allocator(alloc);
+  sort_cmp_funcs_.set_allocator(alloc);
+  pl_agg_udf_params_type_.set_allocator(alloc);
+  grouping_idxs_.set_allocator(alloc);
+  group_idxs_.set_allocator(alloc);
+}
+
+OB_SERIALIZE_MEMBER(ObAggrInfoExtra,
+                    distinct_collations_,
+                    distinct_cmp_funcs_,
+                    distinct_hash_funcs_,
+                    sort_collations_,
+                    sort_cmp_funcs_,
+                    pl_agg_udf_type_id_,
+                    pl_agg_udf_params_type_,
+                    pl_result_type_,
+                    grouping_idxs_,
+                    group_idxs_);
+
+int ObAggrInfoExtra::assign(const ObAggrInfoExtra &rhs)
+{
+  int ret = OB_SUCCESS;
+  pl_agg_udf_type_id_ = rhs.pl_agg_udf_type_id_;
+  pl_result_type_ = rhs.pl_result_type_;
+  OZ(distinct_collations_.assign(rhs.distinct_collations_));
+  OZ(distinct_cmp_funcs_.assign(rhs.distinct_cmp_funcs_));
+  OZ(distinct_hash_funcs_.assign(rhs.distinct_hash_funcs_));
+  OZ(sort_collations_.assign(rhs.sort_collations_));
+  OZ(sort_cmp_funcs_.assign(rhs.sort_cmp_funcs_));
+  OZ(pl_agg_udf_params_type_.assign(rhs.pl_agg_udf_params_type_));
+  OZ(grouping_idxs_.assign(rhs.grouping_idxs_));
+  OZ(group_idxs_.assign(rhs.group_idxs_));
+  return ret;
+}
+
+int ObAggrInfo::init_extra()
+{
+  int ret = OB_SUCCESS;
+  if (extra_ == nullptr) {
+    if (OB_ISNULL(alloc_)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_ISNULL(extra_ = OB_NEWx(ObAggrInfoExtra, alloc_, alloc_))) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    }
+  }
+  return ret;
+}
+
+void ObAggrInfo::reset_extra()
+{
+  if (extra_ != nullptr) {
+    extra_->~ObAggrInfoExtra();
+    alloc_->free(extra_);
+    extra_ = nullptr;
+  }
+}
+
+const ObAggrInfoExtra &ObAggrInfo::get_extra() const
+{
+  static const ObAggrInfoExtra empty;
+  return extra_ == nullptr ? empty : *extra_;
+}
+
 OB_DEF_SERIALIZE(ObAggrInfo)
 {
   int ret = OB_SUCCESS;
@@ -143,22 +214,13 @@ OB_DEF_SERIALIZE(ObAggrInfo)
               is_implicit_first_aggr_,
               has_order_by_,
               param_exprs_,
-              distinct_collations_,
-              distinct_cmp_funcs_,
               group_concat_param_count_,
-              sort_collations_,
-              sort_cmp_funcs_,
               separator_expr_,
               window_size_param_expr_,
               item_size_param_expr_,
               is_need_deserialize_row_,
-              pl_agg_udf_type_id_,
-              pl_agg_udf_params_type_,
-              pl_result_type_,
               bucket_num_param_expr_,
               rollup_idx_,
-              grouping_idxs_,
-              group_idxs_,
               format_json_,
               strict_json_,
               absent_on_null_,
@@ -166,7 +228,11 @@ OB_DEF_SERIALIZE(ObAggrInfo)
               with_unique_keys_,
               max_disuse_param_expr_
   );
-  OB_UNIS_ENCODE(distinct_hash_funcs_);
+  const bool has_extra = extra_ != nullptr;
+  OB_UNIS_ENCODE(has_extra);
+  if (has_extra) {
+    OB_UNIS_ENCODE(*extra_);
+  }
   int8_t grouping_with_hash_rollup = 0;
   if (hash_rollup_info_ != nullptr) {
     grouping_with_hash_rollup = 1;
@@ -188,22 +254,13 @@ OB_DEF_DESERIALIZE(ObAggrInfo)
               is_implicit_first_aggr_,
               has_order_by_,
               param_exprs_,
-              distinct_collations_,
-              distinct_cmp_funcs_,
               group_concat_param_count_,
-              sort_collations_,
-              sort_cmp_funcs_,
               separator_expr_,
               window_size_param_expr_,
               item_size_param_expr_,
               is_need_deserialize_row_,
-              pl_agg_udf_type_id_,
-              pl_agg_udf_params_type_,
-              pl_result_type_,
               bucket_num_param_expr_,
               rollup_idx_,
-              grouping_idxs_,
-              group_idxs_,
               format_json_,
               strict_json_,
               absent_on_null_,
@@ -211,7 +268,16 @@ OB_DEF_DESERIALIZE(ObAggrInfo)
               with_unique_keys_,
               max_disuse_param_expr_
   );
-  OB_UNIS_DECODE(distinct_hash_funcs_);
+  bool has_extra = false;
+  OB_UNIS_DECODE(has_extra);
+  if (OB_SUCC(ret)) {
+    if (!has_extra) {
+      reset_extra();
+    } else if (OB_FAIL(init_extra())) {
+    } else {
+      OB_UNIS_DECODE(*extra_);
+    }
+  }
   int8_t grouping_with_hash_rollup = 0;
   OB_UNIS_DECODE(grouping_with_hash_rollup);
   if (OB_SUCC(ret) && grouping_with_hash_rollup) {
@@ -238,22 +304,13 @@ OB_DEF_SERIALIZE_SIZE(ObAggrInfo)
               is_implicit_first_aggr_,
               has_order_by_,
               param_exprs_,
-              distinct_collations_,
-              distinct_cmp_funcs_,
               group_concat_param_count_,
-              sort_collations_,
-              sort_cmp_funcs_,
               separator_expr_,
               window_size_param_expr_,
               item_size_param_expr_,
               is_need_deserialize_row_,
-              pl_agg_udf_type_id_,
-              pl_agg_udf_params_type_,
-              pl_result_type_,
               bucket_num_param_expr_,
               rollup_idx_,
-              grouping_idxs_,
-              group_idxs_,
               format_json_,
               strict_json_,
               absent_on_null_,
@@ -261,7 +318,11 @@ OB_DEF_SERIALIZE_SIZE(ObAggrInfo)
               with_unique_keys_,
               max_disuse_param_expr_
   );
-  OB_UNIS_ADD_LEN(distinct_hash_funcs_);
+  const bool has_extra = extra_ != nullptr;
+  OB_UNIS_ADD_LEN(has_extra);
+  if (has_extra) {
+    OB_UNIS_ADD_LEN(*extra_);
+  }
   int8_t grouping_id_with_hash_rollup = 0;
   OB_UNIS_ADD_LEN(grouping_id_with_hash_rollup);
   if (hash_rollup_info_ != nullptr) {
@@ -272,6 +333,7 @@ OB_DEF_SERIALIZE_SIZE(ObAggrInfo)
 
 ObAggrInfo::~ObAggrInfo()
 {
+  reset_extra();
 }
 
 int64_t ObAggrInfo::to_string(char *buf, const int64_t buf_len) const
@@ -285,26 +347,39 @@ int64_t ObAggrInfo::to_string(char *buf, const int64_t buf_len) const
        K_(has_order_by),
        K_(is_implicit_first_aggr),
        K_(param_exprs),
-       K_(distinct_collations),
-       K_(distinct_cmp_funcs),
+       "distinct_collations", get_extra().distinct_collations_,
+       "distinct_cmp_funcs", get_extra().distinct_cmp_funcs_,
        K_(group_concat_param_count),
-       K_(sort_collations),
-       K_(sort_cmp_funcs),
+       "sort_collations", get_extra().sort_collations_,
+       "sort_cmp_funcs", get_extra().sort_cmp_funcs_,
        KPC_(separator_expr),
        KPC_(window_size_param_expr),
        KPC_(item_size_param_expr),
        K_(is_need_deserialize_row),
-       K_(pl_agg_udf_type_id),
-       K_(pl_result_type)
+       "pl_agg_udf_type_id", get_extra().pl_agg_udf_type_id_,
+       "pl_result_type", get_extra().pl_result_type_
        );
   J_OBJ_END();
   return pos;
 }
 
+ObAggrInfo &ObAggrInfo::operator=(const ObAggrInfo &rhs)
+{
+  copy_assign_ret_ = assign(rhs);
+  return *this;
+}
+
 int ObAggrInfo::assign(const ObAggrInfo &rhs)
 {
   int ret = OB_SUCCESS;
-  set_allocator(rhs.alloc_);
+  if (this == &rhs) {
+    return ret;
+  }
+  reset_extra();
+  if (alloc_ != rhs.alloc_) {
+    param_exprs_.reset();
+    set_allocator(rhs.alloc_);
+  }
   expr_ = rhs.expr_;
   real_aggr_type_ = rhs.real_aggr_type_;
   has_distinct_ = rhs.has_distinct_;
@@ -317,9 +392,7 @@ int ObAggrInfo::assign(const ObAggrInfo &rhs)
   window_size_param_expr_ = rhs.window_size_param_expr_;
   item_size_param_expr_ = rhs.item_size_param_expr_;
   is_need_deserialize_row_ = rhs.is_need_deserialize_row_;
-  pl_agg_udf_type_id_ = rhs.pl_agg_udf_type_id_;
 
-  pl_result_type_ = rhs.pl_result_type_;
   bucket_num_param_expr_ = rhs.bucket_num_param_expr_;
   rollup_idx_ = rhs.rollup_idx_;
 
@@ -331,14 +404,8 @@ int ObAggrInfo::assign(const ObAggrInfo &rhs)
   max_disuse_param_expr_ = rhs.max_disuse_param_expr_;
   hash_rollup_info_ = nullptr;
   if (OB_FAIL(param_exprs_.assign(rhs.param_exprs_))) {
-  } else if (OB_FAIL(distinct_collations_.assign(rhs.distinct_collations_))) {
-  } else if (OB_FAIL(distinct_cmp_funcs_.assign(rhs.distinct_cmp_funcs_))) {
-  } else if (OB_FAIL(sort_collations_.assign(rhs.sort_collations_))) {
-  } else if (OB_FAIL(sort_cmp_funcs_.assign(rhs.sort_cmp_funcs_))) {
-  } else if (OB_FAIL(pl_agg_udf_params_type_.assign(rhs.pl_agg_udf_params_type_))) {
-  } else if (OB_FAIL(grouping_idxs_.assign(rhs.grouping_idxs_))) {
-  } else if (OB_FAIL(group_idxs_.assign(rhs.group_idxs_))) {
-  } else if (OB_FAIL(distinct_hash_funcs_.assign(rhs.distinct_hash_funcs_))) {
+  } else if (rhs.extra_ != nullptr &&
+             (OB_FAIL(init_extra()) || OB_FAIL(extra_->assign(*rhs.extra_)))) {
   } else if (rhs.hash_rollup_info_ != nullptr) {
     hash_rollup_info_ = OB_NEWx(HashRollupRTInfo, alloc_, (*alloc_));
     if (OB_ISNULL(hash_rollup_info_)) {
@@ -511,8 +578,8 @@ int ObAggregateProcessor::ExtraResult::init_distinct_set(const ObAggrInfo &aggr_
     ret = OB_ALLOCATE_MEMORY_FAILED;
   } else {
     new (unique_sort_op_) ObUniqueSortImpl(op_monitor_info_);
-    if (OB_FAIL(unique_sort_op_->init(&aggr_info.distinct_collations_,
-                                      &aggr_info.distinct_cmp_funcs_,
+    if (OB_FAIL(unique_sort_op_->init(&aggr_info.get_extra().distinct_collations_,
+                                      &aggr_info.get_extra().distinct_cmp_funcs_,
                                       &eval_ctx,
                                       &eval_ctx.exec_ctx_,
                                       need_rewind,
@@ -641,8 +708,8 @@ int ObAggregateProcessor::HashBasedDistinctExtraResult::init_hp_infras()
   int ret = OB_SUCCESS;
   if (inited_hp_infras_) {
     ret = OB_INIT_TWICE;
-  } else if (OB_FAIL(hp_infras_mgr_->init_one_hp_infras(need_rewind_, &aggr_info_->distinct_collations_,
-    &aggr_info_->distinct_cmp_funcs_, &aggr_info_->distinct_hash_funcs_, hp_infras_))) {
+  } else if (OB_FAIL(hp_infras_mgr_->init_one_hp_infras(need_rewind_, &aggr_info_->get_extra().distinct_collations_,
+    &aggr_info_->get_extra().distinct_cmp_funcs_, &aggr_info_->get_extra().distinct_hash_funcs_, hp_infras_))) {
   } else {
     inited_hp_infras_ = true;
   }
@@ -887,8 +954,8 @@ int ObAggregateProcessor::GroupConcatExtraResult::init(const ObAggrInfo &aggr_in
         ret = OB_ALLOCATE_MEMORY_FAILED;
       } else {
         new (sort_op_) ObSortOpImpl(op_monitor_info_);
-        if (OB_FAIL(sort_op_->init(&aggr_info.sort_collations_,
-                                   &aggr_info.sort_cmp_funcs_,
+        if (OB_FAIL(sort_op_->init(&aggr_info.get_extra().sort_collations_,
+                                   &aggr_info.get_extra().sort_cmp_funcs_,
                                    &eval_ctx,
                                    &eval_ctx.exec_ctx_,
                                    false,
@@ -1065,8 +1132,8 @@ int ObAggregateProcessor::HybridHistExtraResult::init(const ObAggrInfo &aggr_inf
       LOG_WARN("fall to alloc buff", "size", sizeof(ObSortOpImpl));
     } else {
       new (sort_op_) ObSortOpImpl(op_monitor_info_);
-      if (OB_FAIL(sort_op_->init(&aggr_info.sort_collations_,
-                                 &aggr_info.sort_cmp_funcs_,
+      if (OB_FAIL(sort_op_->init(&aggr_info.get_extra().sort_collations_,
+                                 &aggr_info.get_extra().sort_cmp_funcs_,
                                  &eval_ctx,
                                  &eval_ctx.exec_ctx_,
                                  false,
@@ -1278,9 +1345,9 @@ ObAggregateProcessor::ObAggregateProcessor(ObEvalCtx &eval_ctx,
       has_extra_(false),
       eval_ctx_(eval_ctx),
       datum_access_ctx_(nullptr),
-      aggr_alloc_(label,
+      aggr_alloc_(ObMemAttr(label, ObCtxIds::WORK_AREA),
                   common::OB_MALLOC_MIDDLE_BLOCK_SIZE,
-                  ObCtxIds::WORK_AREA),
+                  &get_workarea_backing_allocator()),
       cur_batch_group_idx_(0),
       cur_batch_group_buf_(nullptr),
       aggr_infos_(aggr_infos),
@@ -2425,171 +2492,6 @@ int ObAggregateProcessor::generate_group_row(GroupRow *&new_group_row,
   return ret;
 }
 
-int ObAggregateProcessor::fill_group_row(GroupRow *new_group_row,
-                                         const int64_t group_id)
-{
-  int ret = OB_SUCCESS;
-  const int64_t alloc_size = GROUP_CELL_SIZE * aggr_infos_.count();
-  if (alloc_size > 0 && 0 == cur_batch_group_idx_ % BATCH_GROUP_SIZE) {
-    if (OB_ISNULL(cur_batch_group_buf_ = (char *)aggr_alloc_.alloc(
-                alloc_size * BATCH_GROUP_SIZE))) {
-      ret = OB_ALLOCATE_MEMORY_FAILED;
-    } else {
-      // The memset is not needed here because the object will be constructed by NEW.
-      // But we memset first then NEW got a better performance because of better CPU cache locality.
-      MEMSET(cur_batch_group_buf_, 0, alloc_size * BATCH_GROUP_SIZE);
-    }
-  }
-
-  if (OB_SUCC(ret)) {
-    AggrCell *aggr_cells = new (cur_batch_group_buf_)AggrCell[aggr_infos_.count()];
-    new_group_row->n_cells_ = aggr_infos_.count();
-    new_group_row->aggr_cells_ = aggr_cells;
-
-    cur_batch_group_buf_ += alloc_size;
-    ++cur_batch_group_idx_;
-    cur_batch_group_idx_ %= BATCH_GROUP_SIZE;
-  }
-
-  if (OB_SUCC(ret) && has_extra_) {
-    for (int64_t i = 0; OB_SUCC(ret) && i < aggr_infos_.count(); ++i) {
-      const ObAggrInfo &aggr_info = aggr_infos_.at(i);
-      AggrCell &aggr_cell = new_group_row->aggr_cells_[i];
-      switch (aggr_info.get_expr_type()) {
-        case T_FUN_GROUP_CONCAT:
-        case T_FUN_MEDIAN:
-        case T_FUN_GROUP_PERCENTILE_CONT:
-        case T_FUN_GROUP_PERCENTILE_DISC:
-        case T_FUN_WM_CONCAT:
-        case T_FUN_PL_AGG_UDF:
-        case T_FUN_JSON_ARRAYAGG:
-        case T_FUN_ORA_JSON_ARRAYAGG:
-        case T_FUN_JSON_OBJECTAGG:
-        case T_FUN_ORA_JSON_OBJECTAGG: 
-        case T_FUN_SYS_ST_ASMVT:
-        case T_FUNC_SYS_ARRAY_AGG:
-        {
-          void *tmp_buf = NULL;
-          set_need_advance_collect();
-          aggr_cell.set_need_advance_collect();
-          if (OB_ISNULL(tmp_buf = aggr_alloc_.alloc(sizeof(GroupConcatExtraResult)))) {
-            ret = OB_ALLOCATE_MEMORY_FAILED;
-          } else {
-            GroupConcatExtraResult *result = new (tmp_buf) GroupConcatExtraResult(aggr_alloc_, op_monitor_info_);
-            aggr_cell.set_extra(result);
-            const bool need_rewind = (in_window_func_ || group_id > 0);
-            if (-1 == dir_id_) {
-              ret = OB_ERR_UNEXPECTED;
-            } else if (OB_FAIL(result->init(aggr_info,
-                                     eval_ctx_,
-                                     need_rewind, dir_id_,
-                                     io_event_observer_))) {
-            } else if (aggr_info.separator_expr_ != NULL && aggr_info.separator_expr_->is_const_expr()) {
-              ObDatum *separator_result = NULL;
-              if (OB_UNLIKELY(!aggr_info.separator_expr_->obj_meta_.is_string_type())) {
-                ret = OB_ERR_UNEXPECTED;
-              } else if (OB_FAIL(aggr_info.separator_expr_->eval(eval_ctx_, separator_result))) {
-              } else {
-                int64_t pos = sizeof(ObDatum);
-                int64_t len = pos + (separator_result->null_ ? 0 : separator_result->len_);
-                char *buf = (char*)aggr_alloc_.alloc(len);
-                if (OB_ISNULL(buf)) {
-                  ret = OB_ALLOCATE_MEMORY_FAILED;
-                } else {
-                  ObDatum **separator_datum = const_cast<ObDatum**>(&result->get_separator_datum());
-                  *separator_datum = new (buf) ObDatum;
-                  if (OB_FAIL((*separator_datum)->deep_copy(*separator_result, buf, len, pos))) {
-                  } else {
-                    LOG_DEBUG("succ to calc separator", K(ret), KP(*separator_datum));
-                  }
-                }
-              }
-            }
-          }
-          break;
-        }
-        case T_FUN_HYBRID_HIST: {
-          void *tmp_buf = NULL;
-          if (OB_ISNULL(tmp_buf = aggr_alloc_.alloc(sizeof(HybridHistExtraResult)))) {
-            ret = OB_ALLOCATE_MEMORY_FAILED;
-            LOG_WARN("allocate memory failed", "size", sizeof(HybridHistExtraResult));
-          } else {
-            HybridHistExtraResult *result = new (tmp_buf) HybridHistExtraResult(aggr_alloc_, op_monitor_info_);
-            aggr_cell.set_extra(result);
-            const bool need_rewind = (in_window_func_ || group_id > 0);
-            if (OB_FAIL(result->init(aggr_info,
-                                     eval_ctx_,
-                                     need_rewind,
-                                     io_event_observer_,
-                                     op_monitor_info_))) {
-            }
-          }
-          break;
-        }
-        case T_FUN_TOP_FRE_HIST: {
-          void *tmp_buf = NULL;
-          set_need_advance_collect();
-          aggr_cell.set_need_advance_collect();
-          if (OB_ISNULL(tmp_buf = aggr_alloc_.alloc(sizeof(TopKFreHistExtraResult)))) {
-            ret = OB_ALLOCATE_MEMORY_FAILED;
-          } else {
-            TopKFreHistExtraResult *result = new (tmp_buf) TopKFreHistExtraResult(aggr_alloc_, op_monitor_info_);
-            aggr_cell.set_extra(result);
-          }
-          break;
-        }
-
-        default:
-          break;
-      }
-
-      if (OB_SUCC(ret) && aggr_info.has_distinct_) {
-        set_need_advance_collect();
-        aggr_cell.set_need_advance_collect();
-        if (NULL == aggr_cell.get_extra()) {
-          void *tmp_buf = NULL;
-          if (OB_ISNULL(tmp_buf = aggr_alloc_.alloc(sizeof(HashBasedDistinctExtraResult)))) {
-            ret = OB_ALLOCATE_MEMORY_FAILED;
-          } else {
-            ExtraResult *result = new (tmp_buf) HashBasedDistinctExtraResult(aggr_alloc_, op_monitor_info_);
-            aggr_cell.set_extra(result);
-          }
-        }
-
-        if (OB_SUCC(ret)) {
-          // In window function, get result will be called more than once, rewind is needed.
-          //
-          // The distinct set will iterate twice with rollup, for rollup processing and aggregation,
-          // rewind is needed for the second iteration.
-          //
-          // Rollup is supported and only supported in sort based group by with multi-groups,
-          // only groups with group id greater than zero need to rewind.
-          // The groupid of hash groupby also is greater then 0, then need rewind ???
-          const bool need_rewind = (in_window_func_ || group_id > 0);
-          if (enable_hash_distinct_) {
-            if (OB_ISNULL(hp_infras_mgr_)) {
-              ret = OB_ERR_UNEXPECTED;
-            } else if (OB_FAIL(static_cast<HashBasedDistinctExtraResult*>(
-                      aggr_cell.get_extra())->init_distinct_set(aggr_info,
-                                                                need_rewind,
-                                                                *hp_infras_mgr_,
-                                                                eval_ctx_))) {
-            }
-          } else {
-            if (OB_FAIL(static_cast<ExtraResult*>(aggr_cell.get_extra())->init_distinct_set(
-                aggr_info,
-                eval_ctx_,
-                need_rewind,
-                io_event_observer_))) {
-            }
-          }
-        }
-      }
-    }//end of for
-  }
-  return ret;
-}
-
 int ObAggregateProcessor::init_one_group(const int64_t group_id,
                                          bool fill_pos /* false */)
 {
@@ -2772,9 +2674,9 @@ int ObAggregateProcessor::rollup_aggregation(AggrCell &aggr_cell, AggrCell &roll
         * we set the grouping_id as new_value | old_value
         */
         uint64_t old_value = aggr_cell.get_tiny_num_uint();
-        for (int64_t i = 0; i < aggr_info.grouping_idxs_.count(); i++) {
+        for (int64_t i = 0; i < aggr_info.get_extra().grouping_idxs_.count(); i++) {
           new_value = new_value << 1;
-          int64_t grouping_idx = aggr_info.grouping_idxs_.at(i);
+          int64_t grouping_idx = aggr_info.get_extra().grouping_idxs_.at(i);
           if (grouping_idx >= cur_rollup_group_idx) {
             new_value++;
           }
@@ -2795,8 +2697,8 @@ int ObAggregateProcessor::rollup_aggregation(AggrCell &aggr_cell, AggrCell &roll
       // in normal process, max_group_cnt is INT64_MIN.
       if (max_group_cnt == INT64_MIN) {
         // from normal process;
-        for (int64_t i = 0; !match && i < aggr_info.group_idxs_.count(); i++) {
-          if (cur_rollup_group_idx == aggr_info.group_idxs_.at(i)) {
+        for (int64_t i = 0; !match && i < aggr_info.get_extra().group_idxs_.count(); i++) {
+          if (cur_rollup_group_idx == aggr_info.get_extra().group_idxs_.at(i)) {
             match = true;
           }
         }
@@ -3819,9 +3721,9 @@ int ObAggregateProcessor::collect_aggr_result(
           // last rollup, should calc it manually.
           // normal query only. Batch rollup shouldn't reach here
           new_value = 0;
-          for (int64_t i = 0; i < aggr_info.grouping_idxs_.count(); i++) {
+          for (int64_t i = 0; i < aggr_info.get_extra().grouping_idxs_.count(); i++) {
             new_value = new_value << 1;
-            int64_t grouping_idx = aggr_info.grouping_idxs_.at(i);
+            int64_t grouping_idx = aggr_info.get_extra().grouping_idxs_.at(i);
             if (grouping_idx >= cur_group_id) { new_value++; }
           }
         }
@@ -3837,8 +3739,8 @@ int ObAggregateProcessor::collect_aggr_result(
       if (cur_group_id == max_group_cnt) {
         //last rollup, should calc it manually
         bool match = false;
-        for (int64_t i = 0; !match && i < aggr_info.group_idxs_.count(); i++) {
-          if (cur_group_id == aggr_info.group_idxs_.at(i)) {
+        for (int64_t i = 0; !match && i < aggr_info.get_extra().group_idxs_.count(); i++) {
+          if (cur_group_id == aggr_info.get_extra().group_idxs_.at(i)) {
             new_value++;
             match = true;
           }
@@ -4051,13 +3953,13 @@ int ObAggregateProcessor::collect_aggr_result(
       } else if (extra->is_iterated() && OB_FAIL(extra->rewind())) {
         // Group concat row may be iterated in rollup_process(), rewind here.
       } else if (!extra->is_iterated() && OB_FAIL(extra->finish_add_row())) {
-      } else if (1 != aggr_info.sort_collations_.count() ||
-                 aggr_info.sort_collations_.at(0).field_idx_ >=
+      } else if (1 != aggr_info.get_extra().sort_collations_.count() ||
+                 aggr_info.get_extra().sort_collations_.at(0).field_idx_ >=
                  aggr_info.param_exprs_.count()) {
         ret = OB_ERR_UNEXPECTED;
       } else {
         const int64_t param_idx = 0;
-        const int64_t obj_idx = aggr_info.sort_collations_.at(0).field_idx_;
+        const int64_t obj_idx = aggr_info.get_extra().sort_collations_.at(0).field_idx_;
         const ObChunkDatumStore::StoredRow *storted_row = NULL;
         const int64_t total_row_count = extra->get_row_count();
         char buf_alloc[ObNumber::MAX_CALC_BYTE_LEN];
@@ -4210,7 +4112,7 @@ int ObAggregateProcessor::linear_inter_calc(const ObAggrInfo &aggr_info,
 {
   int ret = OB_SUCCESS;
   auto ctx = static_cast<LinearInterAggrFuncCtx *>(get_aggr_func_ctx(aggr_info));
-  ObExpr *order_expr = aggr_info.param_exprs_.at(aggr_info.sort_collations_.at(0).field_idx_);
+  ObExpr *order_expr = aggr_info.param_exprs_.at(aggr_info.get_extra().sort_collations_.at(0).field_idx_);
   res.set_null();
   if (OB_UNLIKELY(T_QUESTIONMARK == order_expr->type_)) {
     res.set_datum(curr_datum);
@@ -4228,9 +4130,9 @@ int ObAggregateProcessor::linear_inter_calc(const ObAggrInfo &aggr_info,
         factor_meta.type_ = ObNumberType;
         factor_meta.cs_type_ = CS_TYPE_BINARY;
         factor_meta.scale_
-            = ObAccuracy::DDL_DEFAULT_ACCURACY2[0][ObNumberType].get_scale();
+            = ObAccuracy::DDL_DEFAULT_ACCURACY[ObNumberType].get_scale();
         factor_meta.precision_
-            = ObAccuracy::DDL_DEFAULT_ACCURACY2[0][ObNumberType].get_precision();
+            = ObAccuracy::DDL_DEFAULT_ACCURACY[ObNumberType].get_precision();
         if (OB_FAIL(arith->setup_datum_metas(factor_meta /* factor meta */,
                                              order_expr->datum_meta_ /* prev meta */,
                                              order_expr->datum_meta_ /* cur meta */))) {
@@ -4763,16 +4665,16 @@ int ObAggregateProcessor::sub_calc(
       break;
     }
     case ObUIntTC: {
-      // If out of range, get ULONG_MAX from result_datum add to left_value.
-      //    Then left_value will turn to left_value + ULONG_MAX - right.
+      // If out of range, get UINT64_MAX from result_datum add to left_value.
+      //    Then left_value will turn to left_value + UINT64_MAX - right.
       // If not out of range, use left_value sub right_value, not change result_datum.
       uint64_t left_uint = aggr_cell.get_tiny_num_uint();
       uint64_t right_uint = iter_value.get_uint();
       uint64_t dif_uint = left_uint - right_uint;
       if (ObExprMinus::is_uint_uint_out_of_range(left_uint, right_uint, dif_uint)) {
+        const uint64_t uint_max = UINT64_MAX;
         if (ob_is_decimal_int(aggr_info.expr_->datum_meta_.type_)) {
           const int64_t precision = aggr_info.expr_->datum_meta_.precision_;
-          const uint64_t uint_max = (uint64_t)ULONG_MAX;
           ret = calc_overflow_res_to_decimal_int<uint64_t, false>(result_datum, aggr_cell,
                                                                   precision, uint_max);
         } else { // number
@@ -4791,12 +4693,12 @@ int ObAggregateProcessor::sub_calc(
             result_nmb.assign(cnum.desc_.desc_, cnum.digits_ + 0);
           }
           if (OB_FAIL(ret)) {
-          } else if (OB_FAIL(uint_max_nmb.from((uint64_t)ULONG_MAX, uint_allocator))) {
+          } else if (OB_FAIL(uint_max_nmb.from(uint_max, uint_allocator))) {
           } else if (OB_FAIL(result_nmb.sub_v3(uint_max_nmb, result_nmb, allocator, strict_mode))) {
           } else if (OB_FAIL(clone_number_cell(result_nmb, aggr_cell))) {
           }
         }
-        aggr_cell.set_tiny_num_uint((uint64_t)ULONG_MAX - right_uint + left_uint);
+        aggr_cell.set_tiny_num_uint(uint_max - right_uint + left_uint);
       } else {
         aggr_cell.set_tiny_num_uint(dif_uint);
       }
@@ -5775,7 +5677,7 @@ int ObAggregateProcessor::check_rows_equal(const ObChunkDatumStore::LastStoredRo
 {
   int ret = OB_SUCCESS;
   is_equal = false;
-  if (aggr_info.sort_collations_.empty()) {
+  if (aggr_info.get_extra().sort_collations_.empty()) {
     // %sort_columns_ is empty if order by const value, set is_equal to true directly.
     // pre_sort_columns_.store_row_ is NULL here.
     is_equal = true;
@@ -5784,13 +5686,13 @@ int ObAggregateProcessor::check_rows_equal(const ObChunkDatumStore::LastStoredRo
     ret = OB_ERR_UNEXPECTED;
   } else {
     is_equal = true;
-    for (int64_t i = 0; OB_SUCC(ret) && is_equal && i < aggr_info.sort_collations_.count(); ++i) {
-      uint32_t index = aggr_info.sort_collations_.at(i).field_idx_;
+    for (int64_t i = 0; OB_SUCC(ret) && is_equal && i < aggr_info.get_extra().sort_collations_.count(); ++i) {
+      uint32_t index = aggr_info.get_extra().sort_collations_.at(i).field_idx_;
       if (OB_UNLIKELY(index >= prev_row.store_row_->cnt_)) {
         ret = OB_ERR_UNEXPECTED;
       } else {
         int cmp_ret = 0;
-        if (OB_FAIL(aggr_info.sort_cmp_funcs_.at(i).cmp_func_(prev_row.store_row_->cells()[index],
+        if (OB_FAIL(aggr_info.get_extra().sort_cmp_funcs_.at(i).cmp_func_(prev_row.store_row_->cells()[index],
                                                               cur_row.cells()[index],
                                                               cmp_ret,
                                                               datum_access_ctx_))) {
@@ -6025,8 +5927,9 @@ int ObAggregateProcessor::get_wm_concat_result(const ObAggrInfo &aggr_info,
     // Group concat row may be iterated in rollup_process(), rewind here.
   } else if (!extra->is_iterated() && OB_FAIL(extra->finish_add_row())) {
   } else {
-    ObArenaAllocator tmp_alloc(aggr_alloc_.get_label(), common::OB_MALLOC_NORMAL_BLOCK_SIZE,
-                               ObCtxIds::WORK_AREA);
+    ObArenaAllocator tmp_alloc(ObMemAttr(aggr_alloc_.get_label(), ObCtxIds::WORK_AREA),
+                               common::OB_MALLOC_NORMAL_BLOCK_SIZE,
+                               &get_workarea_backing_allocator());
     // Default is comma
     ObString sep_str = ObCharsetUtils::get_const_str(aggr_info.expr_->datum_meta_.cs_type_, ',');
     const ObChunkDatumStore::StoredRow *storted_row = NULL;
@@ -6169,9 +6072,9 @@ int ObAggregateProcessor::get_pl_agg_udf_result(const ObAggrInfo &aggr_info,
   } else if (OB_FAIL(pl_agg_udf_func.init(eval_ctx_.exec_ctx_.get_my_session(),
                                           &(eval_ctx_.exec_ctx_.get_allocator()),
                                           &eval_ctx_.exec_ctx_,
-                                          aggr_info.pl_agg_udf_type_id_,
-                                          aggr_info.pl_agg_udf_params_type_,
-                                          aggr_info.pl_result_type_,
+                                          aggr_info.get_extra().pl_agg_udf_type_id_,
+                                          aggr_info.get_extra().pl_agg_udf_params_type_,
+                                          aggr_info.get_extra().pl_result_type_,
                                           pl_agg_udf_obj))) {
   } else {
     const ObChunkDatumStore::StoredRow *stored_row = NULL;
@@ -6288,7 +6191,7 @@ int ObAggregateProcessor::compute_hybrid_hist_result(const ObAggrInfo &aggr_info
   if (OB_ISNULL(extra) || OB_ISNULL(aggr_info.bucket_num_param_expr_) ||
      OB_UNLIKELY(extra->get_sort_row_count() == 0 ||
                  aggr_info.param_exprs_.count() != 1 ||
-                 aggr_info.sort_collations_.count() != 1 ||
+                 aggr_info.get_extra().sort_collations_.count() != 1 ||
                  !aggr_info.bucket_num_param_expr_->obj_meta_.is_numeric_type())) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(aggr_info.bucket_num_param_expr_->eval(eval_ctx_, bucket_num_result))) {
@@ -6445,10 +6348,6 @@ int ObAggregateProcessor::get_json_arrayagg_result(const ObAggrInfo &aggr_info,
 {
   int ret = OB_SUCCESS;
   common::ObArenaAllocator tmp_alloc(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc_back(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc_arr(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  ObStringBuffer value(&res_alloc_arr);
   const common::ObLobReadOptions *lob_options = nullptr;
   if (OB_FAIL(eval_ctx_.exec_ctx_.get_lob_read_options(lob_options))) {
   } else if (OB_ISNULL(extra) || OB_UNLIKELY(extra->empty())) {
@@ -6463,7 +6362,7 @@ int ObAggregateProcessor::get_json_arrayagg_result(const ObAggrInfo &aggr_info,
     }
     
     // get type
-    ObJsonBinAggSerializer bin_agg(&res_alloc, static_cast<uint8_t>(ObJsonNodeType::J_ARRAY), &res_alloc_back, &res_alloc_arr);
+    JsonContainerBuilder builder(false);
     while (OB_SUCC(ret) && OB_SUCC(extra->get_next_row(storted_row))) {
       ObObj *tmp_obj = NULL;
       if (OB_ISNULL(storted_row)) {
@@ -6479,7 +6378,7 @@ int ObAggregateProcessor::get_json_arrayagg_result(const ObAggrInfo &aggr_info,
           ObCollationType cs_type = tmp_obj->get_collation_type();
           ObScale scale = tmp_obj->get_scale();
           scale = (val_type == ObBitType) ? aggr_info.param_exprs_.at(0)->datum_meta_.length_semantics_ : scale;
-          ObIJsonBase *json_val = NULL;
+          ObString json_binary;
           ObDatum converted_datum;
           converted_datum.set_datum(storted_row->cells()[0]);
           bool has_lob_header = tmp_obj->has_lob_header();
@@ -6500,42 +6399,18 @@ int ObAggregateProcessor::get_json_arrayagg_result(const ObAggrInfo &aggr_info,
             }
           }
 
-          // get json value
-          if (OB_FAIL(ret)) {
-          } else if (is_bool) {
-            void *json_node_buf = tmp_alloc.alloc(sizeof(ObJsonBoolean));
-            if (OB_ISNULL(json_node_buf)) {
-              ret = OB_ALLOCATE_MEMORY_FAILED;
-            } else {
-              ObJsonBoolean *bool_node = (ObJsonBoolean*)new(json_node_buf)ObJsonBoolean(converted_datum.get_bool());
-              json_val = bool_node;
-              if (OB_FAIL(ObJsonBaseFactory::transform(&tmp_alloc, json_val, ObJsonInType::JSON_BIN, json_val))) {
-              }
-            }
-          } else if (ObJsonExprHelper::is_convertible_to_json(val_type)) {
-            if (OB_FAIL(ObJsonExprHelper::transform_convertible_2jsonBase(converted_datum, val_type,
-                                                                          &tmp_alloc, cs_type,
-                                                                          json_val, ObConv2JsonParam(true,
-                                                                          has_lob_header,
-                                                                          true),
-                                                                          lob_options))) {
-            }
-          } else {
-            if (OB_FAIL(ObJsonExprHelper::transform_scalar_2jsonBase(converted_datum, val_type,
-                                                                    &tmp_alloc, scale,
-                                                                    eval_ctx_.exec_ctx_.get_my_session()->get_timezone_info(),
-                                                                    eval_ctx_.exec_ctx_.get_my_session(),
-                                                                    json_val, true))) {
-            }
+          ObObjMeta meta = tmp_obj->get_meta();
+          meta.set_collation_type(cs_type);
+          if (!has_lob_header) { meta.set_inrow(); }
+          if (OB_SUCC(ret)) {
+            ret = ObJsonExprHelper::datum_to_json_binary(converted_datum, meta, scale, is_bool,
+                false, false, false, tmp_alloc, eval_ctx_.exec_ctx_.get_my_session(), lob_options, json_binary);
           }
 
           ObString key;
-          ObJsonBin *jb_node = nullptr;
           if (OB_FAIL(ret)) {
-          } else if (OB_ISNULL(jb_node = static_cast<ObJsonBin*>(json_val))) {
-            ret = OB_ERR_UNDEFINED;
-          } else if (OB_FAIL(bin_agg.append_key_and_value(key, value, jb_node))) {
-          } else if (bin_agg.get_approximate_length() > OB_MAX_PACKET_LENGTH * 2) {
+          } else if (OB_FAIL(builder.append_aggregate(key, json_binary))) {
+          } else if (builder.approximate_length() > OB_MAX_PACKET_LENGTH * 2) {
             ret = OB_ERR_TOO_LONG_STRING_IN_CONCAT;
           } else {
             tmp_alloc.reset();
@@ -6546,12 +6421,12 @@ int ObAggregateProcessor::get_json_arrayagg_result(const ObAggrInfo &aggr_info,
     if (ret != OB_ITER_END && ret != OB_SUCCESS) {
     } else {
       ret = OB_SUCCESS;
-      if (OB_FAIL(bin_agg.serialize())) {
+      ObString binary;
+      if (OB_FAIL(builder.finish(binary, true))) {
       } else {
-        ObStringBuffer *buff = bin_agg.get_buffer();
         ObTextStringDatumResult text_result(ObJsonType, aggr_info.expr_->obj_meta_.has_lob_header(), &concat_result);
-        if (OB_FAIL(text_result.init(buff->length(), &aggr_alloc_))) {
-        } else if (OB_FAIL(text_result.append(buff->ptr(), buff->length()))) {
+        if (OB_FAIL(text_result.init(binary.length(), &aggr_alloc_))) {
+        } else if (OB_FAIL(text_result.append(binary.ptr(), binary.length()))) {
         } else {
           text_result.set_result();
         }
@@ -6567,10 +6442,6 @@ int ObAggregateProcessor::get_ora_json_arrayagg_result(const ObAggrInfo &aggr_in
 {
   int ret = OB_SUCCESS;
   common::ObArenaAllocator tmp_alloc(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc_back(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc_arr(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  ObStringBuffer value(&res_alloc_arr);
   const common::ObLobReadOptions *lob_options = nullptr;
   if (OB_FAIL(eval_ctx_.exec_ctx_.get_lob_read_options(lob_options))) {
   } else if (OB_ISNULL(extra) || OB_UNLIKELY(extra->empty())) {
@@ -6586,7 +6457,7 @@ int ObAggregateProcessor::get_ora_json_arrayagg_result(const ObAggrInfo &aggr_in
     bool is_format_json = aggr_info.format_json_;
     bool is_absent_on_null = !aggr_info.absent_on_null_;
     bool is_strict = aggr_info.strict_json_;
-    ObJsonBinAggSerializer bin_agg(&res_alloc, static_cast<uint8_t>(ObJsonNodeType::J_ARRAY), &res_alloc_back, &res_alloc_arr);
+    JsonContainerBuilder builder(false);
 
     while (OB_SUCC(ret) && OB_SUCC(extra->get_next_row(storted_row))) {
       if (OB_ISNULL(storted_row) || storted_row->cnt_ < 1) {
@@ -6596,20 +6467,16 @@ int ObAggregateProcessor::get_ora_json_arrayagg_result(const ObAggrInfo &aggr_in
         ObObjType val_type = data_meta.get_type();
         ObScale scale = data_meta.get_scale();
         ObCollationType cs_type = data_meta.get_collation_type();
-        ObIJsonBase *json_val = nullptr;
-        ObJsonBin *jb_node = nullptr;
+        ObString json_binary;
         ObString key;
 
-        if (OB_FAIL(ObJsonExprHelper::datum_to_json_val(&datum, data_meta, &tmp_alloc,
-            eval_ctx_.exec_ctx_.get_my_session(), json_val, false, is_format_json, is_strict, true,
-            lob_options))) {
+        if (OB_FAIL(ObJsonExprHelper::datum_to_json_binary(datum, data_meta, data_meta.get_scale(), false,
+            is_format_json, is_strict, true, tmp_alloc, eval_ctx_.exec_ctx_.get_my_session(), lob_options, json_binary))) {
         } else if (is_absent_on_null 
-                   && (val_type == ObNullType || json_val->json_type() == ObJsonNodeType::J_NULL)) {
+                   && (val_type == ObNullType || (json_binary.length() > 0 && json_binary.ptr()[0] == 0))) {
           // do nothing , continue
-        } else if (OB_ISNULL(jb_node = static_cast<ObJsonBin*>(json_val))) {
-          ret = OB_ERR_UNDEFINED;
-        } else if (OB_FAIL(bin_agg.append_key_and_value(key, value, jb_node))) {
-        } else if (bin_agg.get_approximate_length() > OB_MAX_PACKET_LENGTH * 2) {
+        } else if (OB_FAIL(builder.append_aggregate(key, json_binary))) {
+        } else if (builder.approximate_length() > OB_MAX_PACKET_LENGTH * 2) {
           ret = OB_ERR_TOO_LONG_STRING_IN_CONCAT;
         } else {
           tmp_alloc.reset();
@@ -6620,31 +6487,25 @@ int ObAggregateProcessor::get_ora_json_arrayagg_result(const ObAggrInfo &aggr_in
     if (ret != OB_ITER_END && ret != OB_SUCCESS) {
     } else {
       ret = OB_SUCCESS;
-      ParseNode parse_node;
-      parse_node.value_ = aggr_info.returning_type_;
+      CastTypeDescriptor type_descriptor(aggr_info.returning_type_);
 
-      ObObjType rsp_type = static_cast<ObObjType>(parse_node.int16_values_[OB_NODE_CAST_TYPE_IDX]);
-      ObCollationType rsp_cs_type = static_cast<ObCollationType>(parse_node.int16_values_[OB_NODE_CAST_COLL_IDX]);
-      int32_t rsp_len = parse_node.int32_values_[OB_NODE_CAST_C_LEN_IDX];
+      ObObjType rsp_type = static_cast<ObObjType>(type_descriptor.type());
+      ObCollationType rsp_cs_type = static_cast<ObCollationType>(type_descriptor.collation());
+      int32_t rsp_len = type_descriptor.length();
 
-      if (!parse_node.value_) {
+      if (!type_descriptor.value()) {
         rsp_type = ObJsonType;
         rsp_cs_type = CS_TYPE_UTF8MB4_BIN;
         rsp_len = (ObAccuracy::DDL_DEFAULT_ACCURACY[ObJsonType]).get_length();
       }
 
       ObJsonBuffer string_buffer(&tmp_alloc);
-      if (OB_FAIL(bin_agg.serialize()))  {
+      ObString binary;
+      if (OB_FAIL(builder.finish(binary, true)))  {
       } else if (ob_is_string_type(rsp_type)) {
-        ObIJsonBase *j_base = NULL;
-        ObStringBuffer *buff = bin_agg.get_buffer();
-        if (OB_FAIL(ObJsonBaseFactory::get_json_base(&tmp_alloc, 
-                                                      buff->string(), 
-                                                      ObJsonInType::JSON_BIN, 
-                                                      ObJsonInType::JSON_BIN, 
-                                                      j_base, 0,
-                                                      ObJsonExprHelper::get_json_max_depth_config()))) {
-        } else if (OB_FAIL(j_base->print(string_buffer, true, buff->length(), false))) {
+        ObString text;
+        if (OB_FAIL(builder.format(text))) {
+        } else if (OB_FAIL(string_buffer.append(text))) {
         } else if (rsp_type == ObVarcharType && string_buffer.length() > rsp_len) {
           char res_ptr[OB_MAX_DECIMAL_PRECISION] = {0};
           if (OB_ISNULL(ObCharset::lltostr(rsp_len, res_ptr, 10, 1))) {
@@ -6655,8 +6516,7 @@ int ObAggregateProcessor::get_ora_json_arrayagg_result(const ObAggrInfo &aggr_in
                                                                string_buffer.string(), &aggr_alloc_))) {
         }
       } else if (ob_is_json(rsp_type)) {
-        ObStringBuffer *buff = bin_agg.get_buffer();
-        if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(*aggr_info.expr_, eval_ctx_, concat_result, buff->string(), &aggr_alloc_))) {
+        if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(*aggr_info.expr_, eval_ctx_, concat_result, binary, &aggr_alloc_))) {
         }
       } else {
         ret = OB_ERR_UNEXPECTED;
@@ -6673,10 +6533,6 @@ int ObAggregateProcessor::get_json_objectagg_result(const ObAggrInfo &aggr_info,
   int ret = OB_SUCCESS;
   const int col_num = 2;
   common::ObArenaAllocator tmp_alloc(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc_back(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc_arr(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  ObStringBuffer value(&res_alloc_arr);
   const common::ObLobReadOptions *lob_options = nullptr;
   if (OB_FAIL(eval_ctx_.exec_ctx_.get_lob_read_options(lob_options))) {
   } else if (OB_ISNULL(extra) || OB_UNLIKELY(extra->empty())) {
@@ -6690,7 +6546,7 @@ int ObAggregateProcessor::get_json_objectagg_result(const ObAggrInfo &aggr_info,
     bool is_bool = false;
     if (OB_FAIL(extra->get_bool_mark(1, is_bool))) {
     }
-    ObJsonBinAggSerializer bin_agg(&res_alloc, static_cast<uint8_t>(ObJsonNodeType::J_OBJECT), &res_alloc_back, &res_alloc_arr);
+    JsonContainerBuilder builder(true);
     while (OB_SUCC(ret) && OB_SUCC(extra->get_next_row(storted_row))) {
       if (OB_ISNULL(storted_row)) {
         ret = OB_ERR_UNEXPECTED;
@@ -6732,7 +6588,7 @@ int ObAggregateProcessor::get_json_objectagg_result(const ObAggrInfo &aggr_info,
 
           // get key and value, and append to json_object
           ObString key_data;
-          ObIJsonBase *json_val = NULL;
+          ObString json_binary;
           if (OB_FAIL(ret)) {
           } else if (OB_FAIL(deep_copy_ob_string(tmp_alloc, key_string, key_data))) {
           } else {
@@ -6758,40 +6614,18 @@ int ObAggregateProcessor::get_json_objectagg_result(const ObAggrInfo &aggr_info,
               }
             }
 
-            if (OB_FAIL(ret)) {
-            } else if (is_bool) {
-              void *json_node_buf = tmp_alloc.alloc(sizeof(ObJsonBoolean));
-              if (OB_ISNULL(json_node_buf)) {
-                ret = OB_ALLOCATE_MEMORY_FAILED;
-              } else {
-                ObJsonBoolean *bool_node = (ObJsonBoolean*)new(json_node_buf)ObJsonBoolean(storted_row->cells()[1].get_bool());
-                json_val = bool_node;
-                if (OB_FAIL(ObJsonBaseFactory::transform(&tmp_alloc, json_val, ObJsonInType::JSON_BIN, json_val))) {
-                }
-              }
-            } else if (ObJsonExprHelper::is_convertible_to_json(val_type1)) {
-              if (OB_FAIL(ObJsonExprHelper::transform_convertible_2jsonBase(converted_datum, val_type1,
-                                                                            &tmp_alloc, cs_type1,
-                                                                            json_val, ObConv2JsonParam(true,
-                                                                            has_lob_header1, true),
-                                                                            lob_options))) {
-              }
-            } else {
-              if (OB_FAIL(ObJsonExprHelper::transform_scalar_2jsonBase(converted_datum, val_type1,
-                                                                      &tmp_alloc, scale1,
-                                                                      eval_ctx_.exec_ctx_.get_my_session()->get_timezone_info(),
-                                                                      eval_ctx_.exec_ctx_.get_my_session(),
-                                                                      json_val, true))) {
-              }
+            ObObjMeta meta = tmp_obj[1].get_meta();
+            meta.set_collation_type(cs_type1);
+            if (!has_lob_header1) { meta.set_inrow(); }
+            if (OB_SUCC(ret)) {
+              ret = ObJsonExprHelper::datum_to_json_binary(converted_datum, meta, scale1, is_bool,
+                  false, false, false, tmp_alloc, eval_ctx_.exec_ctx_.get_my_session(), lob_options, json_binary);
             }
 
-            ObJsonBin *jb_node = nullptr;
 
             if (OB_FAIL(ret)) {
-            } else if (OB_ISNULL(jb_node = static_cast<ObJsonBin *>(json_val))) {
-              ret = OB_ERR_UNDEFINED;
-            } else if (OB_FAIL(bin_agg.append_key_and_value(key_data, value, jb_node))) {
-            } else if (bin_agg.get_approximate_length() > OB_MAX_PACKET_LENGTH * 2) {
+            } else if (OB_FAIL(builder.append_aggregate(key_data, json_binary))) {
+            } else if (builder.approximate_length() > OB_MAX_PACKET_LENGTH * 2) {
               ret = OB_ERR_TOO_LONG_STRING_IN_CONCAT;
             } else {
               tmp_alloc.reset();
@@ -6807,14 +6641,12 @@ int ObAggregateProcessor::get_json_objectagg_result(const ObAggrInfo &aggr_info,
     if (ret != OB_ITER_END && ret != OB_SUCCESS) {
     } else {
       ret = OB_SUCCESS;
-      bin_agg.set_sort_and_unique();
-      // output res
-      if (OB_FAIL(bin_agg.serialize())) {
+      ObString binary;
+      if (OB_FAIL(builder.finish(binary, true))) {
       } else {
-        ObStringBuffer *buff = bin_agg.get_buffer();
         ObTextStringDatumResult text_result(ObJsonType, aggr_info.expr_->obj_meta_.has_lob_header(), &concat_result);
-        if (OB_FAIL(text_result.init(buff->length(), &aggr_alloc_))) {
-        } else if (OB_FAIL(text_result.append(buff->ptr(), buff->length()))) {
+        if (OB_FAIL(text_result.init(binary.length(), &aggr_alloc_))) {
+        } else if (OB_FAIL(text_result.append(binary.ptr(), binary.length()))) {
         } else {
           text_result.set_result();
         }
@@ -6830,10 +6662,6 @@ int ObAggregateProcessor::get_ora_json_objectagg_result(const ObAggrInfo &aggr_i
 {
   int ret = OB_SUCCESS;
   common::ObArenaAllocator tmp_alloc(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc_back(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  common::ObArenaAllocator res_alloc_arr(ObModIds::OB_SQL_AGGR_FUNC, OB_MALLOC_NORMAL_BLOCK_SIZE);
-  ObStringBuffer value(&res_alloc_arr);
   const common::ObLobReadOptions *lob_options = nullptr;
 
   if (OB_FAIL(eval_ctx_.exec_ctx_.get_lob_read_options(lob_options))) {
@@ -6854,7 +6682,7 @@ int ObAggregateProcessor::get_ora_json_objectagg_result(const ObAggrInfo &aggr_i
     bool is_strict = aggr_info.strict_json_;
     bool is_with_unique_keys = aggr_info.with_unique_keys_;
 
-    ObJsonBinAggSerializer bin_agg(&res_alloc, static_cast<uint8_t>(ObJsonNodeType::J_OBJECT), &res_alloc_back, &res_alloc_arr);
+    JsonContainerBuilder builder(true);
 
     while (OB_SUCC(ret) && OB_SUCC(extra->get_next_row(storted_row))) {
       if (OB_ISNULL(storted_row) || storted_row->cnt_ < 2) {
@@ -6881,7 +6709,7 @@ int ObAggregateProcessor::get_ora_json_objectagg_result(const ObAggrInfo &aggr_i
           ObScale scale = meta_value.get_scale();
 
           ObString key_string = datum_key.get_string();
-          ObIJsonBase *json_val = nullptr;
+          ObString json_binary;
 
           bool need_key_string_convert = (ObCharset::charset_type_by_coll(cs_type_key) != CHARSET_UTF8MB4);
 
@@ -6893,17 +6721,13 @@ int ObAggregateProcessor::get_ora_json_objectagg_result(const ObAggrInfo &aggr_i
             && OB_FAIL(ObExprUtil::convert_string_collation(key_string, cs_type_key, key_string, 
                                                             CS_TYPE_UTF8MB4_BIN, tmp_alloc))) {
           } else if (!need_key_string_convert && OB_FAIL(deep_copy_ob_string(tmp_alloc, key_string, key_string))) {
-          } else if (OB_FAIL(ObJsonExprHelper::datum_to_json_val(&datum_value, meta_value, &tmp_alloc,
-              eval_ctx_.exec_ctx_.get_my_session(), json_val, false, is_format_json, is_strict, true,
-              lob_options))) {
-          } else if (is_absent_on_null && json_val->json_type() == ObJsonNodeType::J_NULL) {
+          } else if (OB_FAIL(ObJsonExprHelper::datum_to_json_binary(datum_value, meta_value, meta_value.get_scale(), false,
+              is_format_json, is_strict, true, tmp_alloc, eval_ctx_.exec_ctx_.get_my_session(), lob_options, json_binary))) {
+          } else if (is_absent_on_null && (json_binary.length() > 0 && json_binary.ptr()[0] == 0)) {
             // do nothing , continue
           } else {
-            ObJsonBin *jb_node = nullptr;
-            if (OB_ISNULL(jb_node = static_cast<ObJsonBin *>(json_val))) {
-              ret = OB_ERR_UNDEFINED;
-            } else if (OB_FAIL(bin_agg.append_key_and_value(key_string, value, jb_node))) {
-            } else if (bin_agg.get_approximate_length() > OB_MAX_PACKET_LENGTH * 2) {
+            if (OB_FAIL(builder.append_aggregate(key_string, json_binary))) {
+            } else if (builder.approximate_length() > OB_MAX_PACKET_LENGTH * 2) {
               ret = OB_ERR_TOO_LONG_STRING_IN_CONCAT;
             } else {
               tmp_alloc.reset();
@@ -6917,16 +6741,16 @@ int ObAggregateProcessor::get_ora_json_objectagg_result(const ObAggrInfo &aggr_i
     if (ret != OB_ITER_END && ret != OB_SUCCESS) {
     } else {
       ret = OB_SUCCESS;
-      ParseNode parse_node;
+      CastTypeDescriptor type_descriptor;
       bool is_default_type = false;
 
-      parse_node.value_ = aggr_info.returning_type_;
-      ObObjType rsp_type = static_cast<ObObjType>(parse_node.int16_values_[OB_NODE_CAST_TYPE_IDX]);
-      ObCollationType rsp_cs_type = static_cast<ObCollationType>(parse_node.int16_values_[OB_NODE_CAST_COLL_IDX]);
-      int32_t rsp_len = parse_node.int32_values_[OB_NODE_CAST_C_LEN_IDX];
+      type_descriptor = CastTypeDescriptor(aggr_info.returning_type_);
+      ObObjType rsp_type = static_cast<ObObjType>(type_descriptor.type());
+      ObCollationType rsp_cs_type = static_cast<ObCollationType>(type_descriptor.collation());
+      int32_t rsp_len = type_descriptor.length();
       //int64_t result_likely_size = j_obj.get_serialize_size();
 
-      if (!parse_node.value_) {
+      if (!type_descriptor.value()) {
         is_default_type = true;
         rsp_type = ObJsonType;
         rsp_cs_type = CS_TYPE_UTF8MB4_BIN;
@@ -6934,27 +6758,18 @@ int ObAggregateProcessor::get_ora_json_objectagg_result(const ObAggrInfo &aggr_i
       }
 
       ObJsonBuffer string_buffer(&tmp_alloc);
-      ObStringBuffer *buff = nullptr;
+      ObString binary;
 
       
-      if (is_strict || (ob_is_json(rsp_type) && !is_default_type) || is_with_unique_keys) {
-        bin_agg.set_sort_and_unique();
-      }
-
-      if (OB_FAIL(bin_agg.serialize())) {
+      const bool unique = is_strict || (ob_is_json(rsp_type) && !is_default_type) || is_with_unique_keys;
+      if (OB_FAIL(builder.finish(binary, true, unique, unique))) {
       } else if ((is_with_unique_keys || ob_is_json(rsp_type) || is_strict)
-                  && (bin_agg.get_key_info_count() > bin_agg.get_last_count())) {
+                  && builder.input_count() > builder.output_count()) {
         ret = OB_ERR_DUPLICATE_KEY;
-      } else if (OB_FALSE_IT(buff = bin_agg.get_buffer())) {
       } else if (ob_is_string_type(rsp_type)) {
-        ObIJsonBase *j_base = NULL;
-        if (OB_FAIL(ObJsonBaseFactory::get_json_base(&tmp_alloc, 
-                                                      buff->string(), 
-                                                      ObJsonInType::JSON_BIN, 
-                                                      ObJsonInType::JSON_BIN, 
-                                                      j_base, 0,
-                                                      ObJsonExprHelper::get_json_max_depth_config()))) {
-        } else if (OB_FAIL(j_base->print(string_buffer, true, buff->length(), false))) {
+        ObString text;
+        if (OB_FAIL(builder.format(text))) {
+        } else if (OB_FAIL(string_buffer.append(text))) {
         } else if (rsp_type == ObVarcharType && string_buffer.length() > rsp_len) {
           char res_ptr[OB_MAX_DECIMAL_PRECISION] = {0};
           if (OB_ISNULL(ObCharset::lltostr(rsp_len, res_ptr, 10, 1))) {
@@ -6965,7 +6780,7 @@ int ObAggregateProcessor::get_ora_json_objectagg_result(const ObAggrInfo &aggr_i
                                                                string_buffer.string(), &aggr_alloc_))) {
         }
       } else if (ob_is_json(rsp_type)) {
-        if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(*aggr_info.expr_, eval_ctx_, concat_result, buff->string(), &aggr_alloc_))) {
+        if (OB_FAIL(ObJsonExprHelper::pack_json_str_res(*aggr_info.expr_, eval_ctx_, concat_result, binary, &aggr_alloc_))) {
         }
       } else {
         ret = OB_ERR_UNEXPECTED;
@@ -7314,11 +7129,10 @@ int ObAggregateProcessor::init_asmvt_result(ObIAllocator &allocator,
                                             mvt_agg_result &mvt_res)
 {
   int ret = OB_SUCCESS;
-  uint32_t column_cnt = 0;
   bool is_param_done = false;
   int param_cnt = 0;
   mvt_res.inited_ = true;
-  // try get first geom column and column number
+  // try get first geom column
   for (uint32_t i = 0; i < aggr_info.param_exprs_.count() && OB_SUCC(ret); i++) {
     if (i == 0) {
       param_cnt = tmp_obj[i].get_int();
@@ -7326,9 +7140,7 @@ int ObAggregateProcessor::init_asmvt_result(ObIAllocator &allocator,
     } 
     ObExpr *expr = aggr_info.param_exprs_.at(i);
     if (i >= mvt_res.column_offset_ && expr->type_ == T_REF_COLUMN) {
-      ObString key_name;
       is_param_done = true;
-      column_cnt++;
       if (i + 1 >= obj_cnt) {
         ret = OB_ERR_UNEXPECTED;
       } else if (expr->obj_meta_.is_geometry() && mvt_res.geom_idx_ == UINT32_MAX) {
@@ -7339,8 +7151,7 @@ int ObAggregateProcessor::init_asmvt_result(ObIAllocator &allocator,
           } 
         } else if (mvt_res.geom_name_.case_compare(tmp_obj[i + 1].get_string()) == 0) {
           mvt_res.geom_idx_ = i;
-        } else if (OB_FAIL(ob_write_string(allocator, tmp_obj[i + 1].get_string(), key_name, true))) {
-        } else if (OB_FAIL(mvt_res.keys_.push_back(key_name))) {
+        } else if (OB_FAIL(mvt_res.add_key(tmp_obj[i + 1].get_string()))) {
         }
       } else if (!mvt_res.feature_id_name_.empty() && mvt_res.feat_id_idx_ == UINT32_MAX
                 && mvt_res.feature_id_name_.case_compare(tmp_obj[i + 1].get_string()) == 0
@@ -7349,8 +7160,7 @@ int ObAggregateProcessor::init_asmvt_result(ObIAllocator &allocator,
         mvt_res.feat_id_idx_ = i;
       } else if (!expr->obj_meta_.is_json() // json type will be expanded
                 && !expr->obj_meta_.is_enum_or_set()
-                && OB_FAIL(ob_write_string(allocator, tmp_obj[i + 1].get_string(), key_name, true))) {
-      } else if (!expr->obj_meta_.is_json() && !expr->obj_meta_.is_enum_or_set() && OB_FAIL(mvt_res.keys_.push_back(key_name))) {
+                && OB_FAIL(mvt_res.add_key(tmp_obj[i + 1].get_string()))) {
       }
     } else if (!is_param_done) {
       ObObjType type = tmp_obj[i].get_type();
@@ -7424,10 +7234,7 @@ int ObAggregateProcessor::init_asmvt_result(ObIAllocator &allocator,
     if (!mvt_res.feature_id_name_.empty() && mvt_res.feat_id_idx_ == UINT32_MAX) {
       // can't find feature id column
       ret = OB_ERR_INVALID_TYPE_FOR_OP;
-    } else {
-      mvt_res.column_cnt_ = column_cnt;
-      if (OB_FAIL(mvt_res.init_layer())) {
-      }
+    } else if (OB_FAIL(mvt_res.init_layer())) {
     }
   }
   return ret;
@@ -7498,12 +7305,12 @@ int ObAggregateProcessor::check_rows_prefix_str_equal_for_hybrid_hist(const ObCh
   if (OB_ISNULL(prev_row.store_row_) ||
       OB_UNLIKELY(!obj_meta.is_lob_storage() ||
                   prev_row.store_row_->cnt_ != cur_row.cnt_ ||
-                  aggr_info.sort_collations_.count() != cur_row.cnt_)) {
+                  aggr_info.get_extra().sort_collations_.count() != cur_row.cnt_)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
     is_equal = true;
-    for (int64_t i = 0; OB_SUCC(ret) && is_equal && i < aggr_info.sort_collations_.count(); ++i) {
-      uint32_t index = aggr_info.sort_collations_.at(i).field_idx_;
+    for (int64_t i = 0; OB_SUCC(ret) && is_equal && i < aggr_info.get_extra().sort_collations_.count(); ++i) {
+      uint32_t index = aggr_info.get_extra().sort_collations_.at(i).field_idx_;
       common::ObArenaAllocator tmp_alloctor("CalcHybridHist", OB_MALLOC_NORMAL_BLOCK_SIZE);
       ObDatum new_prev_datum;
       ObDatum new_cur_datum;
@@ -7521,7 +7328,7 @@ int ObAggregateProcessor::check_rows_prefix_str_equal_for_hybrid_hist(const ObCh
                                                                             datum_access_ctx_))) {
       } else {
         int cmp_ret = 0;
-        if (OB_FAIL(aggr_info.sort_cmp_funcs_.at(i).cmp_func_(new_prev_datum,
+        if (OB_FAIL(aggr_info.get_extra().sort_cmp_funcs_.at(i).cmp_func_(new_prev_datum,
                                                               new_cur_datum,
                                                               cmp_ret,
                                                               datum_access_ctx_))) {

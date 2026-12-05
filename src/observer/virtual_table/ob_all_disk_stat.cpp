@@ -17,10 +17,7 @@
 #include "observer/virtual_table/ob_all_disk_stat.h"
 
 #include "storage/meta_store/storage_meta_service.h"
-#include "storage/blocksstable/ob_object_manager.h"
-#include "share/io/ob_io_manager.h"
-
-using namespace oceanbase::blocksstable;
+#include "observer/ob_data_file_stats.h"
 using namespace oceanbase::common;
 
 namespace oceanbase
@@ -28,8 +25,9 @@ namespace oceanbase
 namespace observer
 {
 using namespace storage;
-ObInfoSchemaDiskStatTable::ObInfoSchemaDiskStatTable()
+ObInfoSchemaDiskStatTable::ObInfoSchemaDiskStatTable(const storage_io::BlockOwner &block_file)
     : ObVirtualTableScannerIterator(),
+    block_file_(block_file),
     addr_(NULL),
     ipstr_(),
     port_(0),
@@ -84,14 +82,8 @@ int ObInfoSchemaDiskStatTable::inner_get_next_row(ObNewRow *&row)
       ret = OB_ITER_END;
     }
 
-    int temp_ret = OB_SUCCESS;
-    ObDeviceHealthStatus dhs = DEVICE_HEALTH_NORMAL;
-    int64_t data_disk_abnormal_time = 0;
-    if (OB_SUCCESS != (temp_ret = ObIOManager::get_instance().get_device_health_status(dhs,
-        data_disk_abnormal_time))) {
-    }
-
     if (OB_SUCC(ret)) {
+      const auto stats = read_data_file_stats(block_file_);
       for (int64_t cell_idx = 0; OB_SUCC(ret) && cell_idx < col_count; ++cell_idx) {
         uint64_t col_id = output_column_ids_.at(cell_idx);
         switch(col_id) {
@@ -99,28 +91,20 @@ int ObInfoSchemaDiskStatTable::inner_get_next_row(ObNewRow *&row)
             int64_t reserved_size = 0;
             if (OB_FAIL(STORAGE_META_SERVICE.get_reserved_size(reserved_size))) {
             } else {
-              cells[cell_idx].set_int(OB_STORAGE_OBJECT_MGR.get_max_macro_block_count(reserved_size) *OB_STORAGE_OBJECT_MGR.get_macro_block_size());
+              cells[cell_idx].set_int(maximum_data_file_bytes(block_file_, stats, reserved_size));
             }
             break;
           }
           case ALLOCATED_SIZE: {
-            cells[cell_idx].set_int(OB_STORAGE_OBJECT_MGR.get_total_macro_block_count() *OB_STORAGE_OBJECT_MGR.get_macro_block_size());
+            cells[cell_idx].set_int(stats.capacity);
             break;
           }
           case USED_SIZE: {
-            cells[cell_idx].set_int(OB_STORAGE_OBJECT_MGR.get_used_macro_block_count() *OB_STORAGE_OBJECT_MGR.get_macro_block_size());
+            cells[cell_idx].set_int(used_data_file_bytes(stats));
             break;
           }
           case FREE_SIZE: {
-            cells[cell_idx].set_int(OB_STORAGE_OBJECT_MGR.get_free_macro_block_count() *OB_STORAGE_OBJECT_MGR.get_macro_block_size());
-            break;
-          }
-          case IS_DISK_VALID: {
-            cells[cell_idx].set_int(DEVICE_HEALTH_NORMAL != dhs ? 0 : 1);
-            break;
-          }
-          case DISK_ERROR_BEGIN_TS: {
-            cells[cell_idx].set_int(DEVICE_HEALTH_NORMAL != dhs ? data_disk_abnormal_time : 0);
+            cells[cell_idx].set_int(stats.free_blocks * stats.block_size);
             break;
           }
           default: {

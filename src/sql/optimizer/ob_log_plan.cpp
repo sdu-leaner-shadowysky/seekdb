@@ -15,11 +15,12 @@
  */
 
 #define USING_LOG_PREFIX SQL_OPT
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_log_plan.h"
 #include "sql/optimizer/ob_pwj_comparer.h"
 #include "sql/optimizer/stat/ob_opt_stat_manager.h"
 #include "sql/optimizer/ob_log_table_scan.h"
+#include "sql/optimizer/graph_feedback_loop_log_op.h"
 #include "sql/optimizer/ob_log_join_filter.h"
 #include "sql/optimizer/ob_log_sort.h"
 #include "sql/optimizer/ob_log_group_by.h"
@@ -9207,8 +9208,10 @@ int ObLogPlan::get_source_table_info(ObLogicalOperator &top,
                                                         source_table_part)))) {
     }
   }
-  if (OB_SUCC(ret) && OB_UNLIKELY(log_op_def::ObLogOpType::LOG_SET == top.get_type()
-                                  && NULL != source_sharding)) {
+  if (OB_SUCC(ret) && OB_UNLIKELY(
+          (log_op_def::ObLogOpType::LOG_SET == top.get_type()
+           || log_op_def::ObLogOpType::LOG_GRAPH_FEEDBACK_LOOP == top.get_type())
+          && NULL != source_sharding)) {
     int64_t total_part_cnt = 0;
     if (!source_sharding->is_distributed() && OB_FAIL(source_sharding->get_total_part_cnt(total_part_cnt))) {
     } else if (source_sharding->is_distributed() || total_part_cnt > 1) {
@@ -9467,6 +9470,7 @@ int ObLogPlan::adjust_final_plan_info(ObLogicalOperator *&op)
         child->set_parent(op);
         op->set_child(i, child);
         if (op->get_type() == log_op_def::LOG_SET ||
+            op->get_type() == log_op_def::LOG_GRAPH_FEEDBACK_LOOP ||
             op->get_type() == log_op_def::LOG_SUBPLAN_SCAN ||
             (op->get_type() == log_op_def::LOG_SUBPLAN_FILTER && i > 0)) {
           child->mark_is_plan_root();
@@ -9553,8 +9557,10 @@ int ObLogPlan::adjust_final_plan_info(ObLogicalOperator *&op)
       }
     }
 
-    if (OB_SUCC(ret) && op->get_type() == LOG_SET &&
-        static_cast<ObLogSet*>(op)->is_recursive_union()) {
+    if (OB_SUCC(ret) &&
+        (op->get_type() == LOG_GRAPH_FEEDBACK_LOOP ||
+         (op->get_type() == LOG_SET &&
+          static_cast<ObLogSet*>(op)->is_recursive_union()))) {
       ObLogicalOperator* right_child = NULL;
       if (OB_UNLIKELY(2 != op->get_num_of_child()) ||
           OB_ISNULL(right_child = op->get_child(ObLogicalOperator::second_child))) {
@@ -9765,6 +9771,18 @@ int ObLogPlan::collect_access_plans(ObLogicalOperator *op)
           table_scan->get_real_index_table_id(),
           table_scan->is_index_scan() && !table_scan->get_is_index_global()))) {
       } else if (OB_FAIL(add_global_table_partition_info(table_partition_info))) {
+      } else if (table_scan->needs_graph_vertex_lookup()
+                 && table_scan->get_is_index_global()
+                 && OB_ISNULL(table_scan->get_global_index_back_table_partition_info())) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("graph vertex base table location is missing", K(ret),
+                 K(table_scan->get_table_id()),
+                 K(table_scan->get_real_ref_table_id()),
+                 K(table_scan->get_real_index_table_id()));
+      } else if (table_scan->needs_graph_vertex_lookup()
+                 && table_scan->get_is_index_global()
+                 && OB_FAIL(add_global_table_partition_info(
+                     table_scan->get_global_index_back_table_partition_info()))) {
       } else { /*do nothing*/ }
     } else if ((log_op_def::LOG_DELETE == op->get_type() ||
                 log_op_def::LOG_UPDATE == op->get_type() ||
@@ -9863,6 +9881,13 @@ int ObLogPlan::collect_access_related_info(ObLogicalOperator &op)
         }
       }
 
+      if (OB_SUCC(ret) && tsc_op.needs_graph_vertex_lookup()
+          && OB_FAIL(add_var_to_array_no_dup(rel_info.related_ids_,
+                                             tsc_op.get_real_ref_table_id()))) {
+        LOG_WARN("failed to append graph vertex base table location", K(ret),
+                 K(tsc_op.get_table_id()), K(tsc_op.get_real_ref_table_id()));
+      }
+
       if (OB_SUCC(ret) && tsc_op.is_text_retrieval_scan()) {
         if (OB_FAIL(add_var_to_array_no_dup(rel_info.related_ids_, tsc_op.get_text_retrieval_info().fwd_idx_tid_))) {
         } else if (!tsc_op.need_skip_rowkey_doc() && OB_FAIL(add_var_to_array_no_dup(rel_info.related_ids_, tsc_op.get_text_retrieval_info().doc_id_idx_tid_))) {
@@ -9932,8 +9957,11 @@ int ObLogPlan::collect_access_related_info(ObLogicalOperator &op)
 
       if (OB_SUCC(ret) && OB_FAIL(optimizer_context_.get_access_relations().push_back(rel_info))) {
       }
-    } else if (tsc_op.get_is_index_global() && tsc_op.get_index_back()) {
-      //for global index lookup
+    } else if (tsc_op.get_is_index_global()
+               && (tsc_op.get_index_back()
+                   || tsc_op.needs_graph_vertex_lookup())) {
+      // Global index back and graph endpoint lookup both need the base-table
+      // location, even if the index covers the relational child scan.
       RelatedTableAccessInfo rel_info;
       rel_info.table_ref_id_ = tsc_op.get_table_id();
       rel_info.ref_table_id_ = tsc_op.get_ref_table_id();
@@ -9942,6 +9970,26 @@ int ObLogPlan::collect_access_related_info(ObLogicalOperator &op)
       } else if (nullptr != tsc_op.get_global_index_back_table_partition_info() && OB_FAIL(rel_info.table_part_infos_.push_back(tsc_op.get_global_index_back_table_partition_info()))) {
       }
       if (OB_SUCC(ret) && OB_FAIL(optimizer_context_.get_access_relations().push_back(rel_info))) {
+      }
+    }
+  } else if (log_op_def::LOG_GRAPH_FEEDBACK_LOOP == op.get_type()) {
+    GraphFeedbackLoopLogOp &graph_op =
+        static_cast<GraphFeedbackLoopLogOp &>(op);
+    const GraphExpandAccessDesc &reverse =
+        graph_op.get_reverse_expand_access_desc();
+    if (reverse.uses_adjacency_index()) {
+      const ObLogTableScan *edge_scan = graph_op.get_step_edge_scan();
+      RelatedTableAccessInfo *relation = edge_scan == nullptr ? nullptr
+          : optimizer_context_.get_access_relation_by_id(
+                edge_scan->get_table_id(), edge_scan->get_real_ref_table_id());
+      if (OB_ISNULL(relation)) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("reverse graph edge access relation is missing", K(ret),
+                 KPC(edge_scan), K(reverse));
+      } else if (OB_FAIL(add_var_to_array_no_dup(
+                     relation->related_ids_, reverse.edge_access_table_id_))) {
+      } else if (OB_FAIL(add_var_to_array_no_dup(
+                     relation->related_ids_, reverse.edge_table_id_))) {
       }
     }
   } else if (op.is_dml_operator()) {
@@ -11285,9 +11333,13 @@ int ObLogPlan::find_possible_join_filter_tables(ObLogicalOperator *op,
       || OB_ISNULL(stmt = get_stmt())
       || OB_ISNULL(stmt->get_query_ctx())) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (op->get_type() == log_op_def::LOG_SET) {
-    ObLogSet *log_set = static_cast<ObLogSet *>(op);
-    bool is_ext_pw = (log_set->get_distributed_algo() == DistAlgo::DIST_SET_PARTITION_WISE);
+  } else if (op->get_type() == log_op_def::LOG_SET
+             || op->get_type() == log_op_def::LOG_GRAPH_FEEDBACK_LOOP) {
+    bool is_ext_pw = false;
+    if (op->get_type() == log_op_def::LOG_SET) {
+      ObLogSet *log_set = static_cast<ObLogSet *>(op);
+      is_ext_pw = log_set->get_distributed_algo() == DistAlgo::DIST_SET_PARTITION_WISE;
+    }
     is_fully_partition_wise |= (op->is_fully_partition_wise() || is_ext_pw);
     for (int64_t i = 0; OB_SUCC(ret) && i < op->get_num_of_child(); ++i) {
       ObLogicalOperator* child_op;
@@ -11606,44 +11658,6 @@ int ObLogPlan::perform_gather_stat_replace(ObLogicalOperator *op)
                                                       table_schema))) {
     } else if (OB_ISNULL(table_schema)) {
       ret = OB_ERR_UNEXPECTED;
-    // } else {
-    //   for (int64_t i = 0; OB_SUCC(ret) && i < table_scan->get_pushdown_aggr_exprs().count(); ++i) {
-    //     ObAggFunRawExpr *old_aggr = table_scan->get_pushdown_aggr_exprs().at(i);
-    //     ObRawExpr *param_expr = NULL;
-    //     ObAggFunRawExpr *new_aggr = NULL;
-    //     const ObColumnSchemaV2 *column_schema = NULL;
-    //     if (OB_ISNULL(old_aggr)) {
-    //       ret = OB_ERR_UNEXPECTED;
-    //       LOG_WARN("get unexpected null", K(ret));
-    //     } else if (old_aggr->get_expr_type() != T_FUN_MIN &&
-    //                old_aggr->get_expr_type() != T_FUN_MAX) {
-    //       // do nothing
-    //     } else if (OB_UNLIKELY(old_aggr->get_param_count() != 1) ||
-    //                OB_ISNULL(param_expr = old_aggr->get_param_expr(0))) {
-    //       ret = OB_ERR_UNEXPECTED;
-    //       LOG_WARN("get unexpected push down aggr", K(ret), KPC(old_aggr));
-    //     } else if (OB_UNLIKELY(!param_expr->is_column_ref_expr())) {
-    //       // do nothing
-    //     } else if (OB_ISNULL(column_schema = table_schema->get_column_schema(
-    //                static_cast<ObColumnRefRawExpr*>(param_expr)->get_column_id()))) {
-    //       ret = OB_ERR_UNEXPECTED;
-    //       LOG_WARN("get unexpected column schema", K(ret));
-    //     } else if (!column_schema->is_string_type()) {
-    //       // do nothing
-    //     } else if (OB_FAIL(ObRawExprUtils::build_common_aggr_expr(
-    //                        get_optimizer_context().get_expr_factory(),
-    //                        session,
-    //                        old_aggr->get_expr_type() == T_FUN_MIN ? T_FUN_INNER_PREFIX_MIN : T_FUN_INNER_PREFIX_MAX,
-    //                        param_expr,
-    //                        new_aggr))) {
-    //       LOG_WARN("failed to build common aggr expr", K(ret));
-    //     } else if (OB_FAIL(stat_gather_replacer_.add_replace_expr(old_aggr, new_aggr))) {
-    //       LOG_WARN("failed to add replace expr", K(ret));
-    //     } else {
-    //       table_scan->get_pushdown_aggr_exprs().at(i) = new_aggr;
-    //     }
-    //   }
-
     }
 
     if (OB_FAIL(ret)) {
@@ -12429,52 +12443,39 @@ int ObLogPlan::prepare_ivf_vector_index_scan(ObSchemaGetterGuard *schema_guard,
     uint64_t pq_cid_pid_tid = OB_INVALID_ID;
     ObVecIndexInfo &vc_info = table_scan->get_vector_index_info();
     if (vc_info.is_ivf_flat_scan()) {
-      if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFFLAT_CENTROID_LOCAL,
-                                                          vec_col_id,
-                                                          center_id_tid))) {
-      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFFLAT_CID_VECTOR_LOCAL,
-                                                          vec_col_id,
-                                                          cid_vec_tid))) {
-      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFFLAT_ROWKEY_CID_LOCAL,
-                                                          vec_col_id,
-                                                          rowkey_cid_tid))) {
+      if (OB_FAIL(ObVectorIndexUtil::get_latest_avaliable_index_tids_for_ivf(schema_guard,
+                                                                           table_schema,
+                                                                           vec_col_id,
+                                                                           ObVectorIndexAlgorithmType::VIAT_IVF_FLAT,
+                                                                           center_id_tid,
+                                                                           cid_vec_tid,
+                                                                           rowkey_cid_tid,
+                                                                           sq_meta_tid))) {
+        LOG_WARN("fail to get ivf index tid", K(ret), K(vec_col_id));
       } else if (center_id_tid == OB_INVALID_ID || cid_vec_tid == OB_INVALID_ID || rowkey_cid_tid == OB_INVALID_ID) {
         ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("failed to init aux table id", K(ret), K(center_id_tid), K(cid_vec_tid),
+                 K(rowkey_cid_tid), "table_id", table_schema.get_table_id());
       // do not change push order, should be same as ObVectorAuxTableIdx
       } else if (OB_FAIL(vc_info.aux_table_id_.push_back(center_id_tid))) {
       } else if (OB_FAIL(vc_info.aux_table_id_.push_back(cid_vec_tid))) {
       } else if (OB_FAIL(vc_info.aux_table_id_.push_back(rowkey_cid_tid))) {
       }
     } else if (vc_info.is_ivf_sq_scan()) {
-      if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFSQ8_CENTROID_LOCAL,
-                                                          vec_col_id,
-                                                          center_id_tid))) {
-      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFSQ8_CID_VECTOR_LOCAL,
-                                                          vec_col_id,
-                                                          cid_vec_tid))) {
-      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFSQ8_ROWKEY_CID_LOCAL,
-                                                          vec_col_id,
-                                                          rowkey_cid_tid))) {
-      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFSQ8_META_LOCAL,
-                                                          vec_col_id,
-                                                          sq_meta_tid))) {
+      if (OB_FAIL(ObVectorIndexUtil::get_latest_avaliable_index_tids_for_ivf(schema_guard,
+                                                                            table_schema,
+                                                                            vec_col_id,
+                                                                            ObVectorIndexAlgorithmType::VIAT_IVF_SQ8,
+                                                                            center_id_tid,
+                                                                            cid_vec_tid,
+                                                                            rowkey_cid_tid,
+                                                                            sq_meta_tid))) {
+        LOG_WARN("fail to get ivf index tid", K(ret), K(vec_col_id));
       } else if (center_id_tid == OB_INVALID_ID || cid_vec_tid == OB_INVALID_ID
               || rowkey_cid_tid == OB_INVALID_ID || sq_meta_tid == OB_INVALID_ID) {
         ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("failed to init aux table id", K(ret), K(center_id_tid), K(cid_vec_tid),
+                 K(rowkey_cid_tid), K(sq_meta_tid), "table_id", table_schema.get_table_id());
       // do not change push order, should be same as ObVectorAuxTableIdx
       } else if (OB_FAIL(vc_info.aux_table_id_.push_back(center_id_tid))) {
       } else if (OB_FAIL(vc_info.aux_table_id_.push_back(cid_vec_tid))) {
@@ -12482,29 +12483,20 @@ int ObLogPlan::prepare_ivf_vector_index_scan(ObSchemaGetterGuard *schema_guard,
       } else if (OB_FAIL(vc_info.aux_table_id_.push_back(sq_meta_tid))) {
       }
     } else {
-      if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFPQ_CENTROID_LOCAL,
-                                                          vec_col_id,
-                                                          center_id_tid))) {
-      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFPQ_PQ_CENTROID_LOCAL,
-                                                          vec_col_id,
-                                                          pq_id_tid))) {
-      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFPQ_CODE_LOCAL,
-                                                          vec_col_id,
-                                                          pq_code_tid))) {
-      } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard,
-                                                          table_schema,
-                                                          INDEX_TYPE_VEC_IVFPQ_ROWKEY_CID_LOCAL,
-                                                          vec_col_id,
-                                                          pq_cid_pid_tid))) {
+      if (OB_FAIL(ObVectorIndexUtil::get_latest_avaliable_index_tids_for_ivf(schema_guard,
+                                                                            table_schema,
+                                                                            vec_col_id,
+                                                                            ObVectorIndexAlgorithmType::VIAT_IVF_PQ,
+                                                                            center_id_tid,
+                                                                            pq_code_tid,
+                                                                            pq_cid_pid_tid,
+                                                                            pq_id_tid))) {
+        LOG_WARN("fail to get ivf index tid", K(ret), K(vec_col_id));
       } else if (center_id_tid == OB_INVALID_ID || pq_id_tid == OB_INVALID_ID
               || pq_code_tid == OB_INVALID_ID || pq_cid_pid_tid == OB_INVALID_ID) {
         ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("failed to init aux table id", K(ret), K(center_id_tid), K(pq_code_tid),
+                 K(pq_cid_pid_tid), K(pq_id_tid), "table_id", table_schema.get_table_id());
       // do not change push order, should be same as ObVectorAuxTableIdx
       } else if (OB_FAIL(vc_info.aux_table_id_.push_back(center_id_tid))) {
       } else if (OB_FAIL(vc_info.aux_table_id_.push_back(pq_code_tid))) {
@@ -12727,7 +12719,6 @@ int ObLogPlan::try_push_topn_into_text_retrieval_scan(ObLogicalOperator *&top,
   int ret = OB_SUCCESS;
   need_further_sort = true;
   ObLogTableScan *table_scan = NULL;
-  bool has_multi_sort_keys = false;
   ObRawExpr *pushed_limit_expr = NULL;
   ObRawExpr *pushed_offset_expr = NULL;
   if (OB_ISNULL(top) || OB_ISNULL(get_stmt())) {
@@ -12741,10 +12732,12 @@ int ObLogPlan::try_push_topn_into_text_retrieval_scan(ObLogicalOperator *&top,
              table_scan->get_pushdown_filter_exprs().count() != 0) {
     // do nothing, topn pushdown requires that only match filter exists on the base table.
   } else if (sort_keys.count() >= 1 && OB_NOT_NULL(sort_keys.at(0).expr_) &&
-             sort_keys.at(0).expr_ == table_scan->get_text_retrieval_info().match_expr_) {
-    // only accept match expr as prefix sort key.
-    has_multi_sort_keys = sort_keys.count() == 1 ? false : true;
-    need_further_sort = has_multi_sort_keys || table_scan->use_das() || need_exchange;
+             sort_keys.at(0).expr_ == table_scan->get_text_retrieval_info().match_expr_ &&
+             (!sort_keys.at(0).is_descending() || (sort_keys.count() == 1 && !is_fetch_with_ties))) {
+    // Descending retrieval uses a bounded score heap. Ascending retrieval
+    // sends every candidate to the existing DAS sort, which handles ties.
+    const bool has_secondary_key = sort_keys.count() > 1;
+    need_further_sort = has_secondary_key || table_scan->use_das() || need_exchange;
     pushed_limit_expr = need_further_sort ? topn_expr : limit_expr;
     pushed_offset_expr = need_further_sort ? NULL : offset_expr;
     ObSEArray<OrderItem, 1> tmp_sort_keys;
@@ -12752,7 +12745,7 @@ int ObLogPlan::try_push_topn_into_text_retrieval_scan(ObLogicalOperator *&top,
     table_scan->get_text_retrieval_info().topk_offset_expr_ = pushed_offset_expr;
     table_scan->get_text_retrieval_info().sort_key_.expr_ = sort_keys.at(0).expr_;
     table_scan->get_text_retrieval_info().sort_key_.order_type_ = sort_keys.at(0).order_type_;
-    table_scan->get_text_retrieval_info().with_ties_ = (has_multi_sort_keys || is_fetch_with_ties);
+    table_scan->get_text_retrieval_info().with_ties_ = has_secondary_key || is_fetch_with_ties;
     if (OB_FAIL(tmp_sort_keys.push_back(sort_keys.at(0)))) {
     } else if (OB_FAIL(table_scan->set_op_ordering(tmp_sort_keys))) {
     }

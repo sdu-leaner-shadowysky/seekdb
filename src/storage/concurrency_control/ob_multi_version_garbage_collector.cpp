@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-#include "config_bridge.h"
+#include "storage/blocksstable/ob_storage_object_handle.h"
+#include "rust/config.h"
 #include "storage/concurrency_control/ob_multi_version_garbage_collector.h"
 #include "query/ob_i_active_snapshot_service.h"
 #include "share/ob_share_util.h"
@@ -23,7 +24,6 @@
 #include "storage/tx/ob_ts_mgr.h"
 #include "storage/tx/ob_weak_read_util.h"
 #include "share/ob_server_struct.h"
-#include "share/ob_io_device_helper.h"
 
 namespace oceanbase
 {
@@ -45,13 +45,7 @@ ObMultiVersionGarbageCollector::ObMultiVersionGarbageCollector()
 
 ObMultiVersionGarbageCollector::~ObMultiVersionGarbageCollector() {}
 
-int ObMultiVersionGarbageCollector::server_module_init(
-    ObMultiVersionGarbageCollector *&m)
-{
-  return m->init();
-}
-
-int ObMultiVersionGarbageCollector::init()
+int ObMultiVersionGarbageCollector::init(storage_io::BlockOwner &blocks)
 {
   int ret = OB_SUCCESS;
   if (OB_UNLIKELY(is_inited_)) {
@@ -63,6 +57,7 @@ int ObMultiVersionGarbageCollector::init()
     has_error_when_study_ = false;
     gc_is_disabled_ = false;
     local_reserved_snapshot_ = share::SCN::min_scn();
+    blocks_ = &blocks;
     is_inited_ = true;
     MVCC_LOG(INFO, "multi version garbage collector init", KP(this));
   }
@@ -462,7 +457,7 @@ int ObMultiVersionGarbageCollector::is_disk_almost_full_(bool &is_almost_full)
 
   // Case1: io device is almost full
   if (!is_almost_full
-      && OB_FAIL(LOCAL_DEVICE_INSTANCE.check_space_full(required_size))) {
+      && OB_FAIL(blocksstable::check_block_space(*blocks_, required_size))) {
     if (OB_SERVER_OUTOF_DISK_SPACE == ret) {
       ret = OB_SUCCESS;
       is_almost_full = true;

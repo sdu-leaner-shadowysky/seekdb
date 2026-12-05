@@ -232,6 +232,173 @@ int ObTscCgService::generate_tsc_ctdef(ObLogTableScan &op, ObTableScanCtDef &tsc
     tsc_ctdef.attach_spec_.attach_ctdef_ = root_ctdef;
   }
 
+  if (OB_SUCC(ret) && op.needs_graph_vertex_lookup()
+      && OB_FAIL(generate_graph_lookup_ctdef(op, tsc_ctdef))) {
+    LOG_WARN("failed to generate graph vertex lookup ctdef", K(ret),
+             K(op.get_table_id()), K(op.get_real_ref_table_id()),
+             K(op.get_real_index_table_id()));
+  }
+
+  return ret;
+}
+
+int ObTscCgService::generate_graph_lookup_ctdef(
+    const ObLogTableScan &op,
+    ObTableScanCtDef &tsc_ctdef)
+{
+  int ret = OB_SUCCESS;
+  bool has_rowscn = false;
+  const ObTableSchema *table_schema = nullptr;
+  ObSqlSchemaGuard *schema_guard = nullptr;
+  DASScanCGCtx cg_ctx;
+  if (OB_ISNULL(cg_.opt_ctx_)
+      || OB_ISNULL(schema_guard = cg_.opt_ctx_->get_sql_schema_guard())
+      || OB_ISNULL(op.get_stmt())
+      || OB_ISNULL(cg_.opt_ctx_->get_session_info())) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("graph vertex lookup codegen context is incomplete", K(ret),
+             K(cg_.opt_ctx_), K(schema_guard), K(op.get_stmt()));
+  } else if (OB_FAIL(tsc_ctdef.allocate_graph_lookup_ctdef())) {
+    LOG_WARN("failed to allocate graph vertex lookup definitions", K(ret));
+  } else {
+    ObDASScanCtDef &lookup_ctdef = *tsc_ctdef.graph_lookup_ctdef_;
+    lookup_ctdef.ref_table_id_ = op.get_real_ref_table_id();
+    if (OB_FAIL(generate_das_scan_ctdef(op, cg_ctx, lookup_ctdef,
+                                       has_rowscn))) {
+      LOG_WARN("failed to generate graph base-table scan ctdef", K(ret),
+               K(lookup_ctdef.ref_table_id_));
+    } else if (OB_FAIL(schema_guard->get_table_schema(
+                           op.get_table_id(), op.get_ref_table_id(),
+                           op.get_stmt(), table_schema))) {
+    } else if (OB_ISNULL(table_schema)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("graph vertex base table schema is missing", K(ret),
+               K(op.get_table_id()), K(op.get_ref_table_id()));
+    } else if (OB_FAIL(generate_table_access_meta(
+                           op.get_table_id(), *op.get_stmt(), *table_schema,
+                           *cg_.opt_ctx_->get_session_info(),
+                           *tsc_ctdef.graph_lookup_access_meta_))) {
+      LOG_WARN("failed to generate graph vertex lookup access metadata", K(ret),
+               K(op.get_table_id()), K(table_schema->get_table_id()));
+    } else {
+      // The caller supplies exact graph keys, so this DAS operation is always
+      // a get. It intentionally has no source/terminal predicate attached.
+      lookup_ctdef.is_get_ = true;
+      tsc_ctdef.snapshot_item_.need_scn_ |= has_rowscn;
+    }
+  }
+  return ret;
+}
+
+int ObTscCgService::generate_graph_reverse_edge_ctdef(
+    const ObLogTableScan &op,
+    uint64_t reverse_index_id,
+    const ObIArray<ObRawExpr *> &base_rowkey_exprs,
+    const ObTableScanCtDef &forward_ctdef,
+    ObTableScanCtDef &reverse_ctdef)
+{
+  int ret = OB_SUCCESS;
+  ObSqlSchemaGuard *schema_guard = nullptr;
+  const ObTableSchema *base_schema = nullptr;
+  const ObTableSchema *index_schema = nullptr;
+  ObArray<uint64_t> rowkey_ids;
+  ObArray<uint64_t> access_ids;
+  ObArray<ObExpr *> domain_exprs;
+  ObArray<uint64_t> domain_ids;
+  ObDASScanCtDef &index_scan = reverse_ctdef.scan_ctdef_;
+  bool has_rowscn = false;
+  DASScanCGCtx cg_ctx;
+  if (OB_ISNULL(cg_.opt_ctx_) || OB_ISNULL(cg_.phy_plan_)
+      || OB_ISNULL(op.get_stmt())
+      || OB_ISNULL(cg_.opt_ctx_->get_session_info())
+      || OB_ISNULL(schema_guard = cg_.opt_ctx_->get_sql_schema_guard())
+      || reverse_index_id == OB_INVALID_ID
+      || reverse_index_id == op.get_real_ref_table_id()
+      || base_rowkey_exprs.empty()) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(schema_guard->get_table_schema(
+                 op.get_table_id(), op.get_real_ref_table_id(),
+                 op.get_stmt(), base_schema))) {
+  } else if (OB_FAIL(schema_guard->get_table_schema(
+                 op.get_table_id(), reverse_index_id,
+                 op.get_stmt(), index_schema))) {
+  } else if (OB_ISNULL(base_schema) || OB_ISNULL(index_schema)) {
+    ret = OB_SCHEMA_ERROR;
+  } else if (OB_UNLIKELY(index_schema->is_global_index_table()
+                         || index_schema->get_data_table_id()
+                                != base_schema->get_table_id())) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (OB_FAIL(base_schema->get_rowkey_column_ids(rowkey_ids))) {
+  } else if (OB_UNLIKELY(rowkey_ids.count() != base_rowkey_exprs.count())) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("graph reverse index rowkey expressions are incomplete", K(ret),
+             K(rowkey_ids), K(base_rowkey_exprs));
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < rowkey_ids.count(); ++i) {
+    const ObRawExpr *expr = base_rowkey_exprs.at(i);
+    if (OB_ISNULL(expr) || !expr->is_column_ref_expr()
+        || static_cast<const ObColumnRefRawExpr *>(expr)->get_column_id()
+               != rowkey_ids.at(i)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("graph reverse rowkey expression does not match base table",
+               K(ret), K(i), K(rowkey_ids));
+    } else if (OB_FAIL(access_ids.push_back(rowkey_ids.at(i)))) {
+    }
+  }
+  if (OB_SUCC(ret)) {
+    // The index only needs to return the base primary key. Every graph edge
+    // column and edge filter is evaluated after an unfiltered base lookup.
+    index_scan.ref_table_id_ = reverse_index_id;
+    reverse_ctdef.snapshot_item_ = forward_ctdef.snapshot_item_;
+    reverse_ctdef.scan_flags_ = forward_ctdef.scan_flags_;
+    reverse_ctdef.scan_flags_.scan_order_ = ObQueryFlag::NoOrder;
+    reverse_ctdef.scan_flags_.is_need_feedback_ = false;
+    index_scan.table_param_.get_enable_lob_locator_v2() = true;
+    if (OB_FAIL(cg_.generate_rt_exprs(
+            base_rowkey_exprs, index_scan.pd_expr_spec_.access_exprs_))) {
+    } else if (OB_FAIL(cg_.mark_expr_self_produced(base_rowkey_exprs))) {
+    } else if (OB_FAIL(index_scan.access_column_ids_.assign(access_ids))) {
+    } else if (OB_FAIL(schema_guard->get_table_schema_version(
+                   reverse_index_id, index_scan.schema_version_))) {
+    } else if (FALSE_IT(index_scan.table_param_.set_is_partition_table(
+                   index_schema->is_partitioned_table()))) {
+    } else if (OB_FAIL(index_scan.table_param_.convert(
+                   *index_schema, index_scan.access_column_ids_,
+                   index_scan.pd_expr_spec_.pd_storage_flag_, &rowkey_ids,
+                   false))) {
+    } else if (OB_FAIL(generate_das_result_output(
+                   rowkey_ids, domain_exprs, domain_ids, index_scan,
+                   nullptr))) {
+    }
+  }
+  if (OB_SUCC(ret)) {
+    ObIAllocator &allocator = cg_.phy_plan_->get_allocator();
+    reverse_ctdef.lookup_access_meta_ =
+        OB_NEWx(DASTableAccessMeta, &allocator, allocator);
+    if (OB_ISNULL(reverse_ctdef.lookup_access_meta_)) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else if (OB_FAIL(ObDASTaskFactory::alloc_das_ctdef(
+                   DAS_OP_TABLE_SCAN, allocator,
+                   reverse_ctdef.lookup_ctdef_))) {
+    } else if (OB_ISNULL(reverse_ctdef.lookup_ctdef_)) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+    } else {
+      ObDASScanCtDef &lookup = *reverse_ctdef.lookup_ctdef_;
+      lookup.ref_table_id_ = op.get_real_ref_table_id();
+      if (OB_FAIL(generate_das_scan_ctdef(op, cg_ctx, lookup,
+                                          has_rowscn))) {
+      } else if (OB_FAIL(cg_.generate_rt_exprs(
+                     base_rowkey_exprs, lookup.rowkey_exprs_))) {
+      } else if (OB_FAIL(generate_table_access_meta(
+                     op.get_table_id(), *op.get_stmt(), *base_schema,
+                     *cg_.opt_ctx_->get_session_info(),
+                     *reverse_ctdef.lookup_access_meta_))) {
+      } else {
+        lookup.is_get_ = true;
+        reverse_ctdef.snapshot_item_.need_scn_ |= has_rowscn;
+      }
+    }
+  }
   return ret;
 }
 
@@ -331,7 +498,9 @@ int ObTscCgService::calc_enable_use_simplified_scan(
 int ObTscCgService::generate_table_param(const ObLogTableScan &op,
                                          const DASScanCGCtx &cg_ctx,
                                          ObDASScanCtDef &scan_ctdef,
-                                         common::ObIArray<uint64_t> &tsc_out_cols)
+                                         const ObIArray<uint64_t> &aggregate_column_ids,
+                                         const ObIArray<uint64_t> &group_by_column_ids,
+                                         ObIArray<uint64_t> &tsc_out_cols)
 {
   int ret = OB_SUCCESS;
   ObTableID index_id = scan_ctdef.ref_table_id_;
@@ -341,8 +510,8 @@ int ObTscCgService::generate_table_param(const ObLogTableScan &op,
   ObSqlSchemaGuard *schema_guard = cg_.opt_ctx_->get_sql_schema_guard();
   ObBasicSessionInfo *session_info = cg_.opt_ctx_->get_session_info();
   CK(OB_NOT_NULL(schema_guard), OB_NOT_NULL(session_info));
-  if (OB_UNLIKELY(pd_agg && 0 == scan_ctdef.aggregate_column_ids_.count()) ||
-      OB_UNLIKELY(pd_group_by && 0 == scan_ctdef.group_by_column_ids_.count())) {
+  if (OB_UNLIKELY(pd_agg && 0 == aggregate_column_ids.count()) ||
+      OB_UNLIKELY(pd_group_by && 0 == group_by_column_ids.count())) {
     ret = OB_INVALID_ARGUMENT;
   } else if (OB_INVALID_ID == index_id) {
     ret = OB_ERR_UNEXPECTED;
@@ -368,8 +537,8 @@ int ObTscCgService::generate_table_param(const ObLogTableScan &op,
   } else if ((pd_agg || pd_group_by) &&
              OB_FAIL(scan_ctdef.table_param_.convert_group_by(*table_schema,
                                                               scan_ctdef.access_column_ids_,
-                                                              scan_ctdef.aggregate_column_ids_,
-                                                              scan_ctdef.group_by_column_ids_,
+                                                              aggregate_column_ids,
+                                                              group_by_column_ids,
                                                               scan_ctdef.pd_expr_spec_.pd_storage_flag_))) {
   }
   return ret;
@@ -835,6 +1004,8 @@ int ObTscCgService::extract_tsc_access_columns(const ObLogTableScan &op,
 
   if (OB_FAIL(ret)) {
   } else if (OB_FAIL(append_array_no_dup(tsc_exprs, op.get_output_exprs()))) {
+  } else if (OB_FAIL(append_array_no_dup(tsc_exprs, op.get_runtime_access_exprs()))) {
+    LOG_WARN("failed to append runtime table access expressions", K(ret));
   } else if (need_filter_out_match_expr && OB_FAIL(filter_out_match_exprs(tsc_exprs))) {
     // the matching columns of match expr are only used as semantic identifiers and are not actually accessed
   } else if (OB_FAIL(ObRawExprUtils::extract_column_exprs(tsc_exprs, access_exprs, true))) {
@@ -964,7 +1135,9 @@ int ObTscCgService::generate_access_ctdef(const ObLogTableScan &op,
 
 int ObTscCgService::generate_pushdown_aggr_ctdef(const ObLogTableScan &op,
                                                  const DASScanCGCtx &cg_ctx,
-                                                 ObDASScanCtDef &scan_ctdef)
+                                                 ObDASScanCtDef &scan_ctdef,
+                                                 ObIArray<uint64_t> &aggregate_column_ids,
+                                                 ObIArray<uint64_t> &group_by_column_ids)
 {
   int ret = OB_SUCCESS;
   const ObIArray<ObAggFunRawExpr*> &pushdown_aggr_exprs = op.get_pushdown_aggr_exprs();
@@ -981,7 +1154,7 @@ int ObTscCgService::generate_pushdown_aggr_ctdef(const ObLogTableScan &op,
                                        : cg_ctx.is_merge_fts_index_ ? op.get_merge_tr_infos().at(cg_ctx.curr_merge_fts_idx_)
                                        : cg_ctx.is_es_match_ ? op.get_match_tr_infos().at(cg_ctx.curr_match_idx_)
                                        : op.get_text_retrieval_info();
-    if (OB_FAIL(generate_text_ir_pushdown_expr_ctdef(tr_info, op, scan_ctdef))) {
+    if (OB_FAIL(generate_text_ir_pushdown_expr_ctdef(tr_info, op, scan_ctdef, aggregate_column_ids))) {
     }
   } else if (op.get_index_back() && aggregate_output_count > 0) {
     ret = OB_NOT_SUPPORTED;
@@ -992,8 +1165,8 @@ int ObTscCgService::generate_pushdown_aggr_ctdef(const ObLogTableScan &op,
     ExprFixedArray &aggregate_output = scan_ctdef.pd_expr_spec_.pd_storage_aggregate_output_;
     if (aggregate_output_count > 0) {
       scan_ctdef.pd_expr_spec_.pd_storage_flag_.set_aggregate_pushdown(true);
-      OZ(scan_ctdef.aggregate_column_ids_.init(aggregate_output_count));
-      if (OB_FAIL(aggregate_output.reserve(aggregate_output_count))) {
+      if (OB_FAIL(aggregate_column_ids.reserve(aggregate_output_count))) {
+      } else if (OB_FAIL(aggregate_output.reserve(aggregate_output_count))) {
       } else {
         // pushdown_aggr_exprs in convert_table_scan need to set IS_COLUMNLIZED flag
         ObExpr *e = NULL;
@@ -1014,7 +1187,7 @@ int ObTscCgService::generate_pushdown_aggr_ctdef(const ObLogTableScan &op,
       if (OB_ISNULL(aggr_expr)) {
         ret = OB_ERR_UNEXPECTED;
       } else if (aggr_expr->get_real_param_exprs().empty()) {
-        OZ(scan_ctdef.aggregate_column_ids_.push_back(OB_COUNT_AGG_PD_COLUMN_ID));
+        OZ(aggregate_column_ids.push_back(OB_COUNT_AGG_PD_COLUMN_ID));
       } else if (OB_ISNULL(param_expr = aggr_expr->get_param_expr(0)) ||
                  OB_UNLIKELY(!param_expr->is_column_ref_expr())) {
         ret = OB_ERR_UNEXPECTED;
@@ -1024,13 +1197,13 @@ int ObTscCgService::generate_pushdown_aggr_ctdef(const ObLogTableScan &op,
         LOG_ERROR("expected basic column", K(ret), K(col_expr->get_table_id()),
                                            K(op.get_table_id()));
       } else {
-        OZ(scan_ctdef.aggregate_column_ids_.push_back(col_expr->get_column_id()));
+        OZ(aggregate_column_ids.push_back(col_expr->get_column_id()));
       }
     }
 
     if (OB_SUCC(ret) && group_by_column_count > 0) {
       scan_ctdef.pd_expr_spec_.pd_storage_flag_.set_group_by_pushdown(true);
-      OZ(scan_ctdef.group_by_column_ids_.init(group_by_column_count));
+      OZ(group_by_column_ids.reserve(group_by_column_count));
       ARRAY_FOREACH(group_by_columns, i) {
         ObRawExpr *group_expr = group_by_columns.at(i);
         ObColumnRefRawExpr* col_expr = NULL;
@@ -1044,7 +1217,7 @@ int ObTscCgService::generate_pushdown_aggr_ctdef(const ObLogTableScan &op,
           LOG_ERROR("expected basic column", K(ret), K(col_expr->get_table_id()),
                                             K(op.get_table_id()));
         } else {
-          OZ(scan_ctdef.group_by_column_ids_.push_back(col_expr->get_column_id()));
+          OZ(group_by_column_ids.push_back(col_expr->get_column_id()));
         }
       }
     }
@@ -1060,13 +1233,16 @@ int ObTscCgService::generate_das_scan_ctdef(const ObLogTableScan &op,
   int ret = OB_SUCCESS;
   ObArray<ObExpr *> domain_id_expr;
   ObArray<uint64_t> domain_id_col_ids;
+  ObSEArray<uint64_t, 4> aggregate_column_ids;
+  ObSEArray<uint64_t, 4> group_by_column_ids;
 
   // 1. add basic column
   if (OB_FAIL(generate_access_ctdef(op, cg_ctx, scan_ctdef, domain_id_expr, domain_id_col_ids, has_rowscn))) {
   }
   //2. generate pushdown aggr column
   if (OB_SUCC(ret)) {
-    if (OB_FAIL(generate_pushdown_aggr_ctdef(op, cg_ctx, scan_ctdef))) {
+    if (OB_FAIL(generate_pushdown_aggr_ctdef(op, cg_ctx, scan_ctdef,
+                                            aggregate_column_ids, group_by_column_ids))) {
     }
   }
 
@@ -1095,7 +1271,8 @@ int ObTscCgService::generate_das_scan_ctdef(const ObLogTableScan &op,
   //6. generate table param
   ObArray<uint64_t> tsc_out_cols;
   if (OB_SUCC(ret)) {
-    if (OB_FAIL(generate_table_param(op, cg_ctx, scan_ctdef, tsc_out_cols))) {
+    if (OB_FAIL(generate_table_param(op, cg_ctx, scan_ctdef,
+                                     aggregate_column_ids, group_by_column_ids, tsc_out_cols))) {
     }
   }
   //7. generate das result output
@@ -1246,11 +1423,14 @@ int ObTscCgService::extract_das_output_column_ids(const ObLogTableScan &op,
   } else if (op.is_tsc_with_domain_id() && index_schema.is_user_table()) {
     const common::ObIArray<int64_t>& domain_types = op.get_rowkey_domain_types();
     const common::ObIArray<uint64_t>& domain_tids = op.get_rowkey_domain_tids();
+    DASScanDomainInfo *domain_info = nullptr;
     if (domain_types.count() != domain_tids.count()) {
       ret = OB_ERR_UNEXPECTED;
-    } else if (OB_FAIL(scan_ctdef.domain_id_idxs_.init(domain_types.count()))) {
-    } else if (OB_FAIL(scan_ctdef.domain_types_.init(domain_types.count()))) {
-    } else if (OB_FAIL(scan_ctdef.domain_tids_.init(domain_types.count()))) {
+    } else if (domain_types.empty()) {
+    } else if (OB_FAIL(scan_ctdef.init_domain_info(domain_info))) {
+    } else if (OB_FAIL(domain_info->id_idxs_.init(domain_types.count()))) {
+    } else if (OB_FAIL(domain_info->types_.init(domain_types.count()))) {
+    } else if (OB_FAIL(domain_info->tids_.init(domain_types.count()))) {
     } else {
       ObSEArray<uint64_t, 5> domain_id_col_id;
       DomainIdxs domain_id_idx;
@@ -1275,9 +1455,9 @@ int ObTscCgService::extract_das_output_column_ids(const ObLogTableScan &op,
             }
           }
           if (OB_SUCC(ret) && !domain_id_idx.empty()) {
-            if (OB_FAIL(OB_FAIL(scan_ctdef.domain_id_idxs_.push_back(domain_id_idx)))) {
-            } else if (OB_FAIL(scan_ctdef.domain_types_.push_back(cur_type))) {
-            } else if (OB_FAIL(scan_ctdef.domain_tids_.push_back(domain_tids.at(i)))) {
+            if (OB_FAIL(domain_info->id_idxs_.push_back(domain_id_idx))) {
+            } else if (OB_FAIL(domain_info->types_.push_back(cur_type))) {
+            } else if (OB_FAIL(domain_info->tids_.push_back(domain_tids.at(i)))) {
             }
           }
         }
@@ -1894,7 +2074,19 @@ int ObTscCgService::generate_text_ir_ctdef(const ObLogTableScan &op,
 
   if (OB_SUCC(ret)) {
     root_ctdef = ir_scan_ctdef;
-    if (OB_FAIL(generate_text_ir_spec_exprs(tr_info, *ir_scan_ctdef))) {
+    const ObDASScanCtDef *index_scan = ir_scan_ctdef->get_inv_idx_scan_ctdef();
+    const ObTableSchema *index_schema = nullptr;
+    if (OB_ISNULL(index_scan)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (OB_FAIL(schema_guard->get_table_schema(
+        op.get_table_id(), index_scan->ref_table_id_, op.get_stmt(), index_schema))) {
+    } else if (OB_ISNULL(index_schema)) {
+      ret = OB_ERR_UNEXPECTED;
+    } else if (index_schema->is_fts_index() &&
+               OB_FAIL(ir_scan_ctdef->parser_config_.assign(
+                   ctdef_alloc, index_schema->get_parser_name_str(),
+                   index_schema->get_parser_property_str()))) {
+    } else if (OB_FAIL(generate_text_ir_spec_exprs(tr_info, *ir_scan_ctdef))) {
     } else {
       const ObCostTableScanInfo *est_cost_info = op.get_est_cost_info();
       int partition_row_cnt = 0;
@@ -2017,14 +2209,10 @@ int ObTscCgService::generate_index_merge_node_ctdef(const ObLogTableScan &op,
               scan_ctdef->ir_scan_type_ = ObTSCIRScanType::OB_IR_INV_IDX_SCAN;
             }
             if (OB_FAIL(generate_das_scan_ctdef(op, cg_ctx, *scan_ctdef, has_rowscn))) {
-            } else if (OB_NOT_NULL(child->ap_->get_query_range_provider())) {
-              if (NULL != child->ap_->pre_range_graph_) {
-                if (OB_FAIL(scan_ctdef->pre_range_graph_.deep_copy(*child->ap_->pre_range_graph_))) {
-                }
-              }
-              if (OB_FAIL(ret)) {
-              } else if (OB_FAIL(child->ap_->get_query_range_provider()->is_get(scan_ctdef->is_get_))) {
-              }
+            } else if (OB_NOT_NULL(child->ap_->pre_range_graph_) &&
+                       OB_FAIL(scan_ctdef->copy_pre_range_graph(*child->ap_->pre_range_graph_))) {
+            } else if (OB_NOT_NULL(child->ap_->get_query_range_provider()) &&
+                       OB_FAIL(child->ap_->get_query_range_provider()->is_get(scan_ctdef->is_get_))) {
             }
             if (OB_SUCC(ret)) {
               if (INDEX_MERGE_FTS_INDEX == child->node_type_) {
@@ -2701,7 +2889,8 @@ int ObTscCgService::extract_text_ir_das_output_column_ids(
 int ObTscCgService::generate_text_ir_pushdown_expr_ctdef(
     const ObTextRetrievalInfo &tr_info,
     const ObLogTableScan &op,
-    ObDASScanCtDef &scan_ctdef)
+    ObDASScanCtDef &scan_ctdef,
+    ObIArray<uint64_t> &aggregate_column_ids)
 {
   int ret = OB_SUCCESS;
   const uint64_t scan_table_id = scan_ctdef.ref_table_id_;
@@ -2723,7 +2912,7 @@ int ObTscCgService::generate_text_ir_pushdown_expr_ctdef(
     }
 
     if (OB_FAIL(ret)) {
-    } else if (OB_FAIL(scan_ctdef.aggregate_column_ids_.init(agg_expr_arr.count()))) {
+    } else if (OB_FAIL(aggregate_column_ids.reserve(agg_expr_arr.count()))) {
     } else if (OB_FAIL(scan_ctdef.pd_expr_spec_.pd_storage_aggregate_output_.reserve(agg_expr_arr.count()))) {
     }
 
@@ -2748,7 +2937,7 @@ int ObTscCgService::generate_text_ir_pushdown_expr_ctdef(
         ret = OB_ERR_UNEXPECTED;
       } else if (OB_UNLIKELY(param_col_expr->get_table_id() != op.get_table_id() && !param_col_expr->is_doc_id_column())) {
         ret = OB_ERR_UNEXPECTED;
-      } else if (OB_FAIL(scan_ctdef.aggregate_column_ids_.push_back(param_col_expr->get_column_id()))) {
+      } else if (OB_FAIL(aggregate_column_ids.push_back(param_col_expr->get_column_id()))) {
       }
     }
   }
@@ -2999,7 +3188,8 @@ int ObTscCgService::generate_text_ir_spec_exprs(const ObTextRetrievalInfo &tr_in
 {
   int ret = OB_SUCCESS;
   ObSEArray<ObExpr *, 4> result_output;
-  if (OB_ISNULL(tr_info.match_expr_) || OB_ISNULL(tr_info.relevance_expr_) ||
+  if (OB_ISNULL(tr_info.match_expr_) || OB_ISNULL(tr_info.token_cnt_column_) ||
+      OB_ISNULL(tr_info.doc_length_column_) ||
       OB_ISNULL(tr_info.docid_or_rowkey_column_)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(cg_.mark_expr_self_produced(tr_info.match_expr_))) {
@@ -3012,20 +3202,25 @@ int ObTscCgService::generate_text_ir_spec_exprs(const ObTextRetrievalInfo &tr_in
 
     int64_t doc_id_col_idx = -1;
     int64_t doc_length_col_idx = -1;
+    int64_t token_frequency_col_idx = -1;
     for (int64_t i = 0; i < inv_scan_col_id.count(); ++i) {
       if (inv_scan_col_id.at(i) == doc_id_column->get_column_id()) {
         doc_id_col_idx = i;
       } else if (inv_scan_col_id.at(i) == doc_length_column->get_column_id()) {
         doc_length_col_idx = i;
+      } else if (inv_scan_col_id.at(i) == tr_info.token_cnt_column_->get_column_id()) {
+        token_frequency_col_idx = i;
       }
     }
-    if (OB_UNLIKELY(-1 == doc_id_col_idx || -1 == doc_length_col_idx)) {
+    if (OB_UNLIKELY(-1 == doc_id_col_idx || -1 == doc_length_col_idx || -1 == token_frequency_col_idx)) {
       ret = OB_ERR_UNEXPECTED;
     } else {
       text_ir_scan_ctdef.inv_scan_domain_id_col_ =
           text_ir_scan_ctdef.get_inv_idx_scan_ctdef()->pd_expr_spec_.access_exprs_.at(doc_id_col_idx);
       text_ir_scan_ctdef.inv_scan_doc_length_col_ =
           text_ir_scan_ctdef.get_inv_idx_scan_ctdef()->pd_expr_spec_.access_exprs_.at(doc_length_col_idx);
+      text_ir_scan_ctdef.inv_scan_token_frequency_col_ =
+          text_ir_scan_ctdef.get_inv_idx_scan_ctdef()->pd_expr_spec_.access_exprs_.at(token_frequency_col_idx);
       if (OB_FAIL(result_output.push_back(text_ir_scan_ctdef.inv_scan_domain_id_col_))) {
       }
     }
@@ -3046,12 +3241,7 @@ int ObTscCgService::generate_text_ir_spec_exprs(const ObTextRetrievalInfo &tr_in
   }
 
   if (OB_SUCC(ret) && tr_info.need_calc_relevance_) {
-    if (OB_ISNULL(tr_info.relevance_expr_)) {
-      ret = OB_ERR_UNEXPECTED;
-    } else if (OB_FAIL(cg_.generate_rt_expr(*tr_info.relevance_expr_, text_ir_scan_ctdef.relevance_expr_))) {
-    } else if (OB_ISNULL(tr_info.avg_doc_token_cnt_)) {
-      ret = OB_ERR_UNEXPECTED;
-    } else if (OB_FAIL(generate_text_avg_doc_len_est_ctdef(tr_info, text_ir_scan_ctdef))) {
+    if (OB_FAIL(generate_text_avg_doc_len_est_ctdef(tr_info, text_ir_scan_ctdef))) {
     } else {
       text_ir_scan_ctdef.has_avg_doc_len_est_ = true;
     }
@@ -3197,9 +3387,8 @@ int ObTscCgService::generate_text_avg_doc_len_est_ctdef(const ObTextRetrievalInf
   uint64_t column_id = OB_INVALID_ID;
   // reuse inv idx scan ctdef here, since we only need to access skip index of sum(token_cnt) on basline major sstable
   const ObDASScanCtDef *inv_idx_scan_ctdef = text_ir_scan_ctdef.get_inv_idx_scan_ctdef();
-  if (OB_ISNULL(tr_info.avg_doc_token_cnt_) || OB_ISNULL(tr_info.token_cnt_column_) || OB_ISNULL(inv_idx_scan_ctdef)) {
+  if (OB_ISNULL(tr_info.token_cnt_column_) || OB_ISNULL(inv_idx_scan_ctdef)) {
     ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(cg_.generate_rt_expr(*tr_info.avg_doc_token_cnt_, text_ir_scan_ctdef.avg_doc_token_cnt_expr_))) {
   } else if (OB_FAIL(avg_doc_len_est_spec.col_types_.init(1))) {
   } else if (OB_FAIL(avg_doc_len_est_spec.col_store_idxes_.init(1))) {
   } else if (OB_FAIL(avg_doc_len_est_spec.scan_col_proj_.init(1))) {
@@ -3492,72 +3681,6 @@ int ObTscCgService::extract_rowkey_doc_access_columns(
   if (OB_FAIL(ret)) {
   } else if (OB_UNLIKELY(!doc_id_is_found)) {
     ret = OB_ERR_UNEXPECTED;
-  }
-  return ret;
-}
-
-int ObTscCgService::generate_das_scan_ctdef_with_doc_id(
-    const ObLogTableScan &op,
-    ObTableScanCtDef &tsc_ctdef,
-    ObDASScanCtDef *scan_ctdef,
-    ObDASAttachCtDef *&domain_id_merge_ctdef)
-{
-  int ret = OB_SUCCESS;
-  ObArray<ObExpr*> result_outputs;
-  const common::ObIArray<int64_t>& with_domain_types = op.get_rowkey_domain_types();
-  const common::ObIArray<uint64_t>& domain_table_ids = op.get_rowkey_domain_tids();
-  ObDASDocIdMergeCtDef *doc_id_merge_ctdef = nullptr;
-  ObDASScanCtDef *rowkey_doc_scan_ctdef = nullptr;
-  DASScanCGCtx cg_ctx;
-  if (OB_FAIL(ObDASTaskFactory::alloc_das_ctdef(DAS_OP_DOC_ID_MERGE, cg_.phy_plan_->get_allocator(),
-          doc_id_merge_ctdef))) {
-  } else if (OB_ISNULL(doc_id_merge_ctdef->children_ = OB_NEW_ARRAY(ObDASBaseCtDef*, &cg_.phy_plan_->get_allocator(), 2))) {
-    ret = OB_ALLOCATE_MEMORY_FAILED;
-  } else if (OB_FAIL(generate_rowkey_domain_id_ctdef(op, cg_ctx, domain_table_ids.at(0), with_domain_types.at(0), tsc_ctdef, rowkey_doc_scan_ctdef))) {
-  } else if (OB_FAIL(result_outputs.assign(scan_ctdef->result_output_))) {
-  } else if (OB_UNLIKELY(result_outputs.empty())) {
-    ret = OB_ERR_UNEXPECTED;
-  } else {
-    doc_id_merge_ctdef->children_cnt_ = 2;
-    doc_id_merge_ctdef->children_[0] = scan_ctdef;
-    doc_id_merge_ctdef->children_[1] = rowkey_doc_scan_ctdef;
-    if (OB_FAIL(doc_id_merge_ctdef->result_output_.assign(result_outputs))) {
-    } else {
-      domain_id_merge_ctdef = doc_id_merge_ctdef;
-    }
-  }
-  return ret;
-}
-
-int ObTscCgService::generate_das_scan_ctdef_with_vec_vid(
-    const ObLogTableScan &op,
-    ObTableScanCtDef &tsc_ctdef,
-    ObDASScanCtDef *scan_ctdef,
-    ObDASAttachCtDef *&domain_id_merge_ctdef)
-{
-  int ret = OB_SUCCESS;
-  ObArray<ObExpr*> result_outputs;
-  const common::ObIArray<int64_t>& with_domain_types = op.get_rowkey_domain_types();
-  const common::ObIArray<uint64_t>& domain_table_ids = op.get_rowkey_domain_tids();
-  ObDASVIdMergeCtDef *vid_merge_ctdef = nullptr;
-  ObDASScanCtDef *rowkey_vid_scan_ctdef = nullptr;
-  DASScanCGCtx cg_ctx;
-  if (OB_FAIL(ObDASTaskFactory::alloc_das_ctdef(DAS_OP_VID_MERGE, cg_.phy_plan_->get_allocator(),
-          vid_merge_ctdef))) {
-  } else if (OB_ISNULL(vid_merge_ctdef->children_ = OB_NEW_ARRAY(ObDASBaseCtDef*, &cg_.phy_plan_->get_allocator(), 2))) {
-    ret = OB_ALLOCATE_MEMORY_FAILED;
-  } else if (OB_FAIL(generate_rowkey_domain_id_ctdef(op, cg_ctx, domain_table_ids.at(0), with_domain_types.at(0), tsc_ctdef, rowkey_vid_scan_ctdef))) {
-  } else if (OB_FAIL(result_outputs.assign(scan_ctdef->result_output_))) {
-  } else if (OB_UNLIKELY(result_outputs.empty())) {
-    ret = OB_ERR_UNEXPECTED;
-  } else {
-    vid_merge_ctdef->children_cnt_ = 2;
-    vid_merge_ctdef->children_[0] = scan_ctdef;
-    vid_merge_ctdef->children_[1] = rowkey_vid_scan_ctdef;
-    if (OB_FAIL(vid_merge_ctdef->result_output_.assign(result_outputs))) {
-    } else {
-      domain_id_merge_ctdef = vid_merge_ctdef;
-    }
   }
   return ret;
 }

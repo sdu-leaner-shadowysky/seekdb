@@ -26,6 +26,8 @@ namespace sql
 class ObSQLSessionInfo;
 }
 
+namespace share { namespace schema { class GraphSchema; } }
+
 namespace query
 {
 
@@ -39,23 +41,23 @@ public:
   virtual ~ObIRootCommandService() = default;
 
   // Schema and DDL commands.
+  virtual int create_property_graph(const share::schema::GraphSchema &definition,
+                                    const common::ObString &ddl) = 0;
+  virtual int drop_property_graph(uint64_t database_id, const common::ObString &name,
+                                  bool if_exists, const common::ObString &ddl) = 0;
   virtual int modify_system_variable(const obcall::ObModifySysVarArg &arg) = 0;
   virtual int create_database(const obcall::ObCreateDatabaseArg &arg, obcall::UInt64 &db_id) = 0;
-  virtual int parallel_create_table(const obcall::ObCreateTableArg &arg, obcall::ObCreateTableRes &res) = 0;
   virtual int alter_database(const obcall::ObAlterDatabaseArg &arg) = 0;
-  virtual int set_comment(const obcall::ObSetCommentArg &arg, obcall::ObParallelDDLRes &res) = 0;
+  virtual int create_table(const obcall::ObCreateTableArg &arg, obcall::ObCreateTableRes &res) = 0;
   virtual int alter_table(const obcall::ObAlterTableArg &arg, obcall::ObAlterTableRes &res) = 0;
   virtual int maintain_obj_dependency_info(const obcall::ObDependencyObjDDLArg &arg) = 0;
   virtual int rename_table(const obcall::ObRenameTableArg &arg) = 0;
   virtual int fork_table(const obcall::ObForkTableArg &arg, obcall::ObDDLRes &res) = 0;
   virtual int fork_database(const obcall::ObForkDatabaseArg &arg, obcall::ObDDLRes &res) = 0;
   virtual int truncate_table(const obcall::ObTruncateTableArg &arg, obcall::ObDDLRes &res) = 0;
-  virtual int truncate_table_v2(const obcall::ObTruncateTableArg &arg, obcall::ObDDLRes &res) = 0;
   virtual int exchange_partition(const obcall::ObExchangePartitionArg &arg, obcall::ObAlterTableRes &res) = 0;
   virtual int create_index(const obcall::ObCreateIndexArg &arg, obcall::ObAlterTableRes &res) = 0;
-  virtual int parallel_create_index(const obcall::ObCreateIndexArg &arg, obcall::ObAlterTableRes &res) = 0;
   virtual int drop_table(const obcall::ObDropTableArg &arg, obcall::ObDDLRes &res) = 0;
-  virtual int parallel_drop_table(const obcall::ObDropTableArg &arg, obcall::ObDropTableRes &res) = 0;
   virtual int drop_database(const obcall::ObDropDatabaseArg &arg, obcall::ObDropDatabaseRes &res) = 0;
   virtual int drop_index(const obcall::ObDropIndexArg &arg, obcall::ObDropIndexRes &res) = 0;
   virtual int purge_index(const obcall::ObPurgeIndexArg &arg) = 0;

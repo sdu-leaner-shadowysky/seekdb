@@ -18,8 +18,9 @@
 #include "pl/sys_package/ob_dbms_stats.h"
 #include "share/ob_share_util.h"
 #include "share/ob_ex_rpc.h"
+#include "share/rc/ob_server_runtime.h"
 #include "sql/optimizer/stat/ob_dbms_stats_executor.h"
-#include "sql/parser/ob_parser.h"
+#include "sql/syntax.h"
 #include "sql/optimizer/stat/ob_dbms_stats_utils.h"
 #include "sql/optimizer/stat/ob_opt_stat_manager.h"
 #include "sql/optimizer/stat/ob_opt_stat_monitor_manager.h"
@@ -29,6 +30,7 @@
 #include "sql/optimizer/stat/ob_index_stats_estimator.h"
 #include "sql/engine/expr/ob_expr_uuid.h"
 #include "sql/optimizer/ob_optimizer_util.h"
+#include "sql/privilege_check/ob_privilege_check.h"
 
 namespace oceanbase
 {
@@ -36,6 +38,33 @@ using namespace sql;
 using namespace common;
 using namespace share::schema;
 namespace pl {
+
+static int check_stats_table_priv(ObExecContext &ctx,
+                                  const ObTableSchema &table_schema,
+                                  const ObPrivSet required_privs)
+{
+  int ret = OB_SUCCESS;
+  ObSchemaGetterGuard *guard = ctx.get_virtual_table_ctx().schema_guard_;
+  const ObTableSchema *target_table = &table_schema;
+  const ObDatabaseSchema *database = NULL;
+  if (OB_ISNULL(guard) || OB_ISNULL(ctx.get_sql_ctx())) {
+    ret = OB_INVALID_ARGUMENT;
+  } else if (table_schema.is_index_table()
+             && OB_FAIL(guard->get_table_schema(table_schema.get_data_table_id(), target_table))) {
+  } else if (OB_ISNULL(target_table)) {
+    ret = OB_TABLE_NOT_EXIST;
+  } else if (OB_FAIL(guard->get_database_schema(target_table->get_database_id(), database))) {
+  } else if (OB_ISNULL(database)) {
+    ret = OB_ERR_BAD_DATABASE;
+  } else {
+    ret = ObPrivilegeCheck::check_maintenance_priv(*ctx.get_sql_ctx(),
+                                                  database->get_database_name_str(),
+                                                  target_table->get_table_name_str(),
+                                                  required_privs);
+  }
+  return ret;
+}
+
 /**
  * @brief ObDbmsStat::gather_table_stats
  * @param ctx
@@ -399,15 +428,13 @@ int ObDbmsStats::fast_gather_index_stats(ObExecContext &ctx,
 {
   int ret = OB_SUCCESS;
   is_all_fast_gather = true;
-  SMART_VAR(uint64_t[OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1], index_tids) {
-  int64_t index_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1;
+  ObSEArray<uint64_t, 8> index_tids;
   share::schema::ObSchemaGetterGuard *schema_guard = ctx.get_virtual_table_ctx().schema_guard_;
   if (OB_FAIL(ObDbmsStatsUtils::get_table_index_infos(schema_guard,
                                                       data_param.table_id_,
-                                                      index_tids,
-                                                      index_count))) {
+                                                      index_tids))) {
   } else {
-    for (int64_t i = 0; OB_SUCC(ret) && i < index_count; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < index_tids.count(); ++i) {
       StatTable stat_table;
       stat_table.database_id_ = data_param.db_id_;
       stat_table.table_id_ = index_tids[i];
@@ -460,7 +487,6 @@ int ObDbmsStats::fast_gather_index_stats(ObExecContext &ctx,
       }
     }
   }
-  } // smart var
   return ret;
 }
 
@@ -957,14 +983,12 @@ int ObDbmsStats::delete_table_index_stats(sql::ObExecContext &ctx,
                                           const ObTableStatParam data_param)
 {
   int ret = OB_SUCCESS;
-  SMART_VAR(uint64_t[OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1], index_tids) {
-  int64_t index_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1;
+  ObSEArray<uint64_t, 8> index_tids;
   if (OB_FAIL(ObDbmsStatsUtils::get_table_index_infos(ctx.get_virtual_table_ctx().schema_guard_,
                                                       data_param.table_id_,
-                                                      index_tids,
-                                                      index_count))) {
+                                                      index_tids))) {
   } else {
-    for (int64_t i = 0; OB_SUCC(ret) && i < index_count; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < index_tids.count(); ++i) {
       StatTable stat_table;
       stat_table.database_id_ = data_param.db_id_;
       stat_table.table_id_ = index_tids[i];
@@ -985,7 +1009,6 @@ int ObDbmsStats::delete_table_index_stats(sql::ObExecContext &ctx,
       }
     }
   }
-  } // smart var
   return ret;
 }
 
@@ -1058,7 +1081,9 @@ int ObDbmsStats::create_stat_table(ObExecContext &ctx, ParamStore &params, ObObj
       param.db_name_ = session->get_database_name();
     }
     if (OB_SUCC(ret)) {
-      if (OB_FAIL(ObDbmsStatsExportImport::create_stat_table(ctx, param))) {
+      if (OB_FAIL(ObPrivilegeCheck::check_maintenance_priv(
+                      *ctx.get_sql_ctx(), param.db_name_, ObString(), OB_PRIV_CREATE))) {
+      } else if (OB_FAIL(ObDbmsStatsExportImport::create_stat_table(ctx, param))) {
       } else {
       }
     }
@@ -1105,7 +1130,9 @@ int ObDbmsStats::drop_stat_table(ObExecContext &ctx, ParamStore &params, ObObj &
       param.db_name_ = session->get_database_name();
     }
     if (OB_SUCC(ret)) {
-      if (OB_FAIL(ObDbmsStatsExportImport::drop_stat_table(ctx, param))) {
+      if (OB_FAIL(ObPrivilegeCheck::check_maintenance_priv(
+                      *ctx.get_sql_ctx(), param.db_name_, param.tab_name_, OB_PRIV_DROP))) {
+      } else if (OB_FAIL(ObDbmsStatsExportImport::drop_stat_table(ctx, param))) {
       } else {
       }
     }
@@ -1367,14 +1394,12 @@ int ObDbmsStats::export_table_index_stats(sql::ObExecContext &ctx,
                                           const ObTableStatParam data_param)
 {
   int ret = OB_SUCCESS;
-  SMART_VAR(uint64_t[OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1], index_tids) {
-  int64_t index_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1;
+  ObSEArray<uint64_t, 8> index_tids;
   if (OB_FAIL(ObDbmsStatsUtils::get_table_index_infos(ctx.get_virtual_table_ctx().schema_guard_,
                                                       data_param.table_id_,
-                                                      index_tids,
-                                                      index_count))) {
+                                                      index_tids))) {
   } else {
-    for (int64_t i = 0; OB_SUCC(ret) && i < index_count; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < index_tids.count(); ++i) {
       StatTable stat_table;
       stat_table.database_id_ = data_param.db_id_;
       stat_table.table_id_ = index_tids[i];
@@ -1392,7 +1417,6 @@ int ObDbmsStats::export_table_index_stats(sql::ObExecContext &ctx,
       }
     }
   }
-  } // smart vars
   return ret;
 }
 
@@ -1697,14 +1721,12 @@ int ObDbmsStats::import_table_index_stats(sql::ObExecContext &ctx,
                                           const ObTableStatParam data_param)
 {
   int ret = OB_SUCCESS;
-  SMART_VAR(uint64_t[OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1], index_tids) {
-  int64_t index_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1;
+  ObSEArray<uint64_t, 8> index_tids;
   if (OB_FAIL(ObDbmsStatsUtils::get_table_index_infos(ctx.get_virtual_table_ctx().schema_guard_,
                                                       data_param.table_id_,
-                                                      index_tids,
-                                                      index_count))) {
+                                                      index_tids))) {
   } else {
-    for (int64_t i = 0; OB_SUCC(ret) && i < index_count; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < index_tids.count(); ++i) {
       StatTable stat_table;
       stat_table.database_id_ = data_param.db_id_;
       stat_table.table_id_ = index_tids[i];
@@ -1727,7 +1749,6 @@ int ObDbmsStats::import_table_index_stats(sql::ObExecContext &ctx,
       }
     }
   }
-  } // smart var
   return ret;
 }
 
@@ -1884,14 +1905,12 @@ int ObDbmsStats::lock_or_unlock_index_stats(sql::ObExecContext &ctx,
                                             bool is_lock_stats)
 {
   int ret = OB_SUCCESS;
-  SMART_VAR(uint64_t[OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1], index_tids) {
-  int64_t index_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1;
+  ObSEArray<uint64_t, 8> index_tids;
   if (OB_FAIL(ObDbmsStatsUtils::get_table_index_infos(ctx.get_virtual_table_ctx().schema_guard_,
                                                       data_param.table_id_,
-                                                      index_tids,
-                                                      index_count))) {
+                                                      index_tids))) {
   } else {
-    for (int64_t i = 0; OB_SUCC(ret) && i < index_count; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < index_tids.count(); ++i) {
       StatTable stat_table;
       stat_table.database_id_ = data_param.db_id_;
       stat_table.table_id_ = index_tids[i];
@@ -1910,7 +1929,6 @@ int ObDbmsStats::lock_or_unlock_index_stats(sql::ObExecContext &ctx,
       }
     }
   }
-  } // smart var
   return ret;
 }
 
@@ -2247,7 +2265,9 @@ int ObDbmsStats::purge_stats(sql::ObExecContext &ctx,
   int ret = OB_SUCCESS;
   UNUSED(result);
   int64_t specify_time = -1;
-  if (OB_FAIL(check_statistic_table_writeable(ctx))) {
+  if (OB_FAIL(ObPrivilegeCheck::check_maintenance_priv(
+                  *ctx.get_sql_ctx(), ObString(), ObString(), OB_PRIV_SUPER))) {
+  } else if (OB_FAIL(check_statistic_table_writeable(ctx))) {
   } else if (OB_FAIL(ObDbmsStatsUtils::implicit_commit_before_gather_stats(ctx))) {
   } else {
     if (!params.at(0).is_null() && !params.at(0).is_datetime()
@@ -2299,7 +2319,9 @@ int ObDbmsStats::alter_stats_history_retention(sql::ObExecContext &ctx,
   number::ObNumber num_retention;
   int64_t new_retention = OPT_DEFAULT_STATS_RETENTION;//default value
   double retention_tmp = 0.0; // bugfix:
-  if (OB_FAIL(check_statistic_table_writeable(ctx))) {
+  if (OB_FAIL(ObPrivilegeCheck::check_maintenance_priv(
+                  *ctx.get_sql_ctx(), ObString(), ObString(), OB_PRIV_SUPER))) {
+  } else if (OB_FAIL(check_statistic_table_writeable(ctx))) {
   } else if (OB_FAIL(ObDbmsStatsUtils::implicit_commit_before_gather_stats(ctx))) {
   } else if (!params.at(0).is_null() && OB_FAIL(params.at(0).get_number(num_retention))) {
   } else if (!params.at(0).is_null() &&
@@ -2397,7 +2419,9 @@ int ObDbmsStats::reset_global_pref_defaults(sql::ObExecContext &ctx,
   int ret = OB_SUCCESS;
   UNUSED(params);
   UNUSED(result);
-  if (OB_FAIL(check_statistic_table_writeable(ctx))) {
+  if (OB_FAIL(ObPrivilegeCheck::check_maintenance_priv(
+                  *ctx.get_sql_ctx(), ObString(), ObString(), OB_PRIV_SUPER))) {
+  } else if (OB_FAIL(check_statistic_table_writeable(ctx))) {
   } else if (OB_FAIL(ObDbmsStatsUtils::implicit_commit_before_gather_stats(ctx))) {
   } else if (OB_FAIL(ObDbmsStatsPreferences::reset_global_pref_defaults(ctx))) {
   } else {/*do nothing*/}
@@ -2422,8 +2446,7 @@ int ObDbmsStats::get_prefs(sql::ObExecContext &ctx,
   int ret = OB_SUCCESS;
   ObString opt_name;
   ObString dummy_name;
-  ObObjParam dummy_param;
-  dummy_param.set_null();
+  const ObTableSchema *table_schema = NULL;
   ObTableStatParam param;
   param.allocator_ = &ctx.get_allocator();
   ObStatPrefs *stat_pref = NULL;
@@ -2435,7 +2458,8 @@ int ObDbmsStats::get_prefs(sql::ObExecContext &ctx,
                                               ctx.get_my_session()->get_dtc_params(),
                                               opt_name))) {
   } else if (!params.at(2).is_null() &&
-             OB_FAIL(parse_table_part_info(ctx, params.at(1), params.at(2), dummy_param, param))) {
+             OB_FAIL(parse_table_info(ctx, params.at(1), params.at(2), false,
+                                      table_schema, param, OB_PRIV_SELECT))) {
   } else if (OB_FAIL(get_new_stat_pref(ctx, *param.allocator_, opt_name, dummy_name, true, stat_pref))) {
   } else if (OB_ISNULL(stat_pref)) {
     ret = OB_ERR_UNEXPECTED;
@@ -2465,7 +2489,9 @@ int ObDbmsStats::set_global_prefs(sql::ObExecContext &ctx,
   ObString opt_value;
   ObSEArray<uint64_t, 4> table_ids;
   ObStatPrefs *stat_pref = NULL;
-  if (OB_FAIL(check_statistic_table_writeable(ctx))) {
+  if (OB_FAIL(ObPrivilegeCheck::check_maintenance_priv(
+                  *ctx.get_sql_ctx(), ObString(), ObString(), OB_PRIV_SUPER))) {
+  } else if (OB_FAIL(check_statistic_table_writeable(ctx))) {
   } else if (OB_FAIL(ObDbmsStatsUtils::implicit_commit_before_gather_stats(ctx))) {
   } else if (!params.at(0).is_null() && OB_FAIL(params.at(0).get_string(opt_name))) {
   } else if (!params.at(0).is_null() &&
@@ -2690,7 +2716,9 @@ int ObDbmsStats::cancel_gather_stats(sql::ObExecContext &ctx,
   int ret = OB_SUCCESS;
   UNUSED(result);
   ObString task_id;
-  if (OB_UNLIKELY(params.at(0).is_null())) {
+  if (OB_FAIL(ObPrivilegeCheck::check_maintenance_priv(
+                  *ctx.get_sql_ctx(), ObString(), ObString(), OB_PRIV_SUPER))) {
+  } else if (OB_UNLIKELY(params.at(0).is_null())) {
     ret = OB_ERR_DBMS_STATS_PL;
     LOG_USER_ERROR(OB_ERR_DBMS_STATS_PL, "not a valid task id");
   } else if (OB_FAIL(params.at(0).get_string(task_id))) {
@@ -2711,47 +2739,108 @@ int ObDbmsStats::async_gather_stats_job_proc(sql::ObExecContext &ctx,
                                              sql::ParamStore &params,
                                              common::ObObj &result)
 {
+  class AsyncGatherRunningGuard
+  {
+  public:
+    AsyncGatherRunningGuard(ObOptStatMonitorManager *monitor_mgr,
+                            const int64_t &target_epoch,
+                            const bool &completed)
+      : monitor_mgr_(monitor_mgr),
+        target_epoch_(target_epoch),
+        completed_(completed),
+        acquired_(OB_NOT_NULL(monitor_mgr_) && monitor_mgr_->try_begin_async_gather_stats())
+    {}
+    ~AsyncGatherRunningGuard()
+    {
+      if (acquired_) {
+        monitor_mgr_->finish_async_gather_stats(target_epoch_, completed_);
+      }
+    }
+    bool acquired() const { return acquired_; }
+  private:
+    ObOptStatMonitorManager *monitor_mgr_;
+    const int64_t &target_epoch_;
+    const bool &completed_;
+    bool acquired_;
+  };
+
   int ret = OB_SUCCESS;
   UNUSED(result);
   const int64_t start_time = ObTimeUtility::current_time();
   ObOptStatTaskInfo task_info;
   int64_t duration_time = -1;
   int64_t succeed_cnt = 0;
+  int64_t target_epoch = -1;
+  bool strictly_completed = false;
   bool no_async_gather = (OB_E(EventTable::EN_LEADER_STORAGE_ESTIMATION) OB_SUCCESS) != OB_SUCCESS;
   ObSQLSessionInfo *session = ctx.get_my_session();
-  
-  ObSQLSessionInfo::LockGuard query_lock_guard(session->get_query_lock());
-  if (OB_FAIL(check_statistic_table_writeable(ctx))) {
-    ret = OB_SUCCESS;
-    LOG_INFO("async gather stats abort because of statistic table is unwriteable");
-  } else if (OB_FAIL(ObDbmsStatsUtils::implicit_commit_before_gather_stats(ctx))) {
-  } else if (!session->is_user_session() && no_async_gather) {
-    //do nothing
-    LOG_INFO("async gather stats abort because of the trace point and not user seesion", K(session->is_user_session()), K(no_async_gather));
-  } else if (!params.empty() && !params.at(0).is_null() &&
-             OB_FAIL(params.at(0).get_int(duration_time))) {
+  ObOptStatMonitorManager *monitor_mgr =
+      share::server_service<ObOptStatMonitorManager>();
+  AsyncGatherRunningGuard running_guard(monitor_mgr, target_epoch, strictly_completed);
+
+  if (OB_ISNULL(session) || OB_ISNULL(monitor_mgr)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("session or opt stat monitor manager is null", K(ret), KP(session), KP(monitor_mgr));
+  } else if (!running_guard.acquired()) {
+    ret = OB_ERR_DBMS_STATS_PL;
+    LOG_WARN("another async statistics task is already running", K(ret));
+    LOG_USER_ERROR(OB_ERR_DBMS_STATS_PL, "another async statistics task is already running");
   } else {
-    bool is_can_async_gather = true;
-    if (duration_time > 0) {
-      THIS_WORKER.set_timeout_ts(duration_time + ObTimeUtility::current_time());
+    ObSQLSessionInfo::LockGuard query_lock_guard(session->get_query_lock());
+    if (OB_FAIL(check_statistic_table_writeable(ctx))) {
+      ret = OB_SUCCESS;
+      LOG_INFO("async gather stats abort because of statistic table is unwriteable");
+    } else if (OB_FAIL(ObDbmsStatsUtils::implicit_commit_before_gather_stats(ctx))) {
+      LOG_WARN("failed to implicit commit before gather stats", K(ret));
+    } else if (!params.empty() && !params.at(0).is_null() &&
+               OB_FAIL(params.at(0).get_int(duration_time))) {
+      LOG_WARN("failed to get duration", K(ret), K(params.at(0)));
+    } else {
+      bool is_can_async_gather = true;
+      bool has_pending = true;
+      if (duration_time > 0) {
+        THIS_WORKER.set_timeout_ts(duration_time + ObTimeUtility::current_time());
+      }
+      if (OB_FAIL(ObOptStatMonitorManager::flush_database_monitoring_info(
+          ctx, true, true, false, &target_epoch))) {
+        LOG_WARN("failed to flush database monitoring info", K(ret));
+      } else if (OB_FAIL(monitor_mgr->reconcile_persisted_dml_stat_info())) {
+        LOG_WARN("failed to reconcile persisted DML statistics", K(ret));
+      } else if (!session->is_user_session() && no_async_gather) {
+        LOG_INFO("async gather stats abort because of the trace point and not user seesion",
+                 K(session->is_user_session()), K(no_async_gather));
+      } else if (OB_FAIL(init_gather_task_info(
+          ctx, ObOptStatGatherType::AYSNC_GATHER, start_time, 0, task_info))) {
+        LOG_WARN("failed to init gather task info", K(ret));
+      } else if (OB_FAIL(ObDbmsStatsUtils::check_can_async_gather_stats(ctx))) {
+        LOG_WARN("failed to check can async gather stats", K(ret));
+        is_can_async_gather = (ret != OB_ERR_DBMS_STATS_PL);
+      } else if (OB_FAIL(async_gather_table_stats(
+          ctx, duration_time, succeed_cnt, task_info))) {
+        LOG_WARN("failed to gather table stats", K(ret));
+      } else if (task_info.failed_count_ > 0) {
+        LOG_WARN("async gather stats has failed tables", K(task_info.failed_count_));
+      } else if (OB_FAIL(THIS_WORKER.check_status())) {
+        LOG_WARN("async gather stats worker status is not normal", K(ret));
+      } else if (OB_FAIL(ObBasicStatsEstimator::has_async_gather_stats_tables(
+          ctx, has_pending))) {
+        LOG_WARN("failed to check remaining async gather stats candidates", K(ret));
+      } else {
+        strictly_completed = !has_pending;
+      }
+      const int64_t exe_time = ObTimeUtility::current_time() - start_time;
+      LOG_INFO("have been async gathered stats job",
+                "the total used time:", exe_time,
+                "the max duration time:", duration_time,
+                "the toatal gather table cnt:", task_info.task_table_count_,
+                "the succeed to gather table cnt:", succeed_cnt,
+                "the failed to gather table cnt:", task_info.failed_count_,
+                K(strictly_completed), K(target_epoch), K(ret));
+      // Keep the existing SQL interface compatibility for duration timeouts.
+      ret = ret == OB_TIMEOUT ? OB_SUCCESS : ret;
+      task_info.task_end_time_ = ObTimeUtility::current_time();
+      task_info.ret_code_ = is_can_async_gather ? ret : OB_ERR_QUERY_INTERRUPTED;
     }
-    if (OB_FAIL(init_gather_task_info(ctx, ObOptStatGatherType::AYSNC_GATHER, start_time, 0, task_info))) {
-    } else if (OB_FAIL(ObDbmsStatsUtils::check_can_async_gather_stats(ctx))) {
-      is_can_async_gather = (ret != OB_ERR_DBMS_STATS_PL);
-    } else if (OB_FAIL(ObOptStatMonitorManager::flush_database_monitoring_info(ctx))) {
-    } else if (OB_FAIL(async_gather_table_stats(ctx, duration_time, succeed_cnt, task_info))) {
-    } else {/*do nothing*/}
-    const int64_t exe_time = ObTimeUtility::current_time() - start_time;
-    LOG_INFO("have been async gathered stats job",
-              "the total used time:", exe_time,
-              "the max duration time:", duration_time,
-              "the toatal gather table cnt:", task_info.task_table_count_,
-              "the succeed to gather table cnt:", succeed_cnt,
-              "the failed to gather table cnt:", task_info.failed_count_, K(ret));
-    //reset the error code, the reason is that the total gather time is reach the duration time.
-    ret = ret == OB_TIMEOUT ? OB_SUCCESS : ret;
-    task_info.task_end_time_ = ObTimeUtility::current_time();
-    task_info.ret_code_ = is_can_async_gather ? ret : OB_ERR_QUERY_INTERRUPTED;
   }
   return ret;
 }
@@ -3070,20 +3159,16 @@ int ObDbmsStats::init_column_stat_params(ObIAllocator &allocator,
       }
     }
   }
-  SMART_VAR(uint64_t[OB_MAX_AUX_TABLE_PER_MAIN_TABLE], tids) {
-  int64_t index_aux_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE;
+  ObSEArray<uint64_t, 8> tids;
   const ObTableSchema *index_schema = NULL;
   
   if (OB_FAIL(ret)) {//do nothing
   } else if (OB_FAIL(schema_guard.get_can_read_index_array(table_schema.get_table_id(),
                                                            tids,
-                                                           index_aux_count,
                                                            true, /*with_global_index*/
                                                            false /*domain index*/))) {
-  } else if (index_aux_count > OB_MAX_AUX_TABLE_PER_MAIN_TABLE) {
-    ret = OB_ERR_UNEXPECTED;
   } else {
-    for (int64_t i = 0; OB_SUCC(ret) && i < index_aux_count; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < tids.count(); ++i) {
       if (OB_FAIL(schema_guard.get_table_schema( tids[i], index_schema))) {
       } else if (OB_ISNULL(index_schema)) {
         ret = OB_ERR_UNEXPECTED;
@@ -3113,7 +3198,6 @@ int ObDbmsStats::init_column_stat_params(ObIAllocator &allocator,
       }
     }
   }
-  } // smart var
   return ret;
 }
 
@@ -3316,7 +3400,8 @@ int ObDbmsStats::parse_table_info(ObExecContext &ctx,
                                   const ObObjParam &tab_name,
                                   const bool is_index,
                                   const share::schema::ObTableSchema *&table_schema,
-                                  ObTableStatParam &param)
+                                  ObTableStatParam &param,
+                                  const ObPrivSet required_privs)
 {
   int ret = OB_SUCCESS;
   share::schema::ObSchemaGetterGuard *schema_guard = ctx.get_virtual_table_ctx().schema_guard_;
@@ -3368,6 +3453,9 @@ int ObDbmsStats::parse_table_info(ObExecContext &ctx,
       } else {/*do nothing*/}
     }
   }
+  if (OB_SUCC(ret) && table_schema != NULL && !table_schema->is_view_table()
+      && OB_FAIL(check_stats_table_priv(ctx, *table_schema, required_privs))) {
+  }
   if (OB_SUCC(ret) && table_schema != NULL && !table_schema->is_view_table()) {
     param.table_id_ = table_schema->get_table_id();
     param.ref_table_type_ = table_schema->get_table_type();
@@ -3410,6 +3498,9 @@ int ObDbmsStats::parse_table_info(ObExecContext &ctx,
   } else {
     
     param.is_temp_table_ = table_schema->is_tmp_table();
+  }
+  if (OB_SUCC(ret) && table_schema != NULL && !table_schema->is_view_table()
+      && OB_FAIL(check_stats_table_priv(ctx, *table_schema, OB_PRIV_SELECT | OB_PRIV_INSERT))) {
   }
   if (OB_SUCC(ret) && table_schema != NULL && !table_schema->is_view_table()) {
     param.table_id_ = table_schema->get_table_id();
@@ -3903,140 +3994,93 @@ int ObDbmsStats::parse_method_opt(sql::ObExecContext &ctx,
     ret = OB_ERR_UNEXPECTED;
   } else {
     ObParser parser(*allocator,
-                    ctx.get_my_session()->get_sql_mode(),
-                    ctx.get_my_session()->get_charsets4parser());
+                    ctx.get_my_session()->get_sql_mode());
     ParseMode parse_mode = METHOD_OPT_MODE;
-    ParseResult parse_result;
-    const ParseNode *for_stmt = NULL;
-    if (OB_FAIL(parser.parse(method_opt, parse_result, parse_mode))) {
-    } else if (OB_ISNULL(parse_result.result_tree_) ||
-              OB_ISNULL(for_stmt = parse_result.result_tree_->children_[0])) {
+    ParsedSql syntax;
+    if (OB_FAIL(parser.parse(method_opt, syntax, parse_mode))) {
+    } else if (OB_ISNULL(syntax.statement()) ||
+               syntax.statement()->kind() != peg::NodeKind::StatsOptions) {
       ret = OB_ERR_UNEXPECTED;
-    } else if (OB_UNLIKELY(for_stmt->type_ != T_METHOD_OPT_LIST) ||
-              OB_UNLIKELY(for_stmt->num_child_ < 1)) {
-      ret = OB_ERR_UNEXPECTED;
-    }
-    ObSEArray<ObString, 4> all_for_col;
-    for (int64_t i = 0; OB_SUCC(ret) && i < for_stmt->num_child_; ++i) {
-      ParseNode *child_node = for_stmt->children_[i];
-      if (OB_ISNULL(child_node)) {
-        ret = OB_ERR_UNEXPECTED;
-      } else if (T_FOR_ALL == child_node->type_) {
-        if (OB_FAIL(parser_for_all_clause(child_node, column_params, is_async_gather, use_size_auto))) {
-        } else {/*do nothing*/}
-      } else if (T_FOR_COLUMNS == child_node->type_) {
-        if (OB_FAIL(parser_for_columns_clause(child_node, column_params, all_for_col))) {
-        } else {/*do nothing*/}
-      } else {
-        ret = OB_ERR_UNEXPECTED;
+    } else {
+      ObSEArray<ObString, 4> all_for_col;
+      for (const auto &clause : peg::statistics_clauses(*syntax.statement())) {
+        if (OB_FAIL(ret)) {
+          break;
+        } else if (peg::statistics_scope(clause) == peg::StatisticsScope::Columns) {
+          ret = parser_for_columns_clause(clause, column_params, all_for_col);
+        } else {
+          ret = parser_for_all_clause(clause, column_params, is_async_gather, use_size_auto);
+        }
       }
     }
   }
   return ret;
 }
 
-int ObDbmsStats::parser_for_all_clause(const ParseNode *for_all_node,
+int ObDbmsStats::parser_for_all_clause(const peg::Node &clause,
                                        ObIArray<ObColumnStatParam> &column_params,
                                        const bool is_async_gather,
                                        bool &use_size_auto)
 {
   int ret = OB_SUCCESS;
   use_size_auto = false;
-  if (OB_ISNULL(for_all_node) || OB_UNLIKELY(for_all_node->type_ != T_FOR_ALL)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else {
-    MethodOptColConf for_all_conf;
-    MethodOptSizeConf size_conf;
-    ParseNode *first  = NULL;
-    if (OB_UNLIKELY(2 != for_all_node->num_child_) ||
-        OB_ISNULL(first  = for_all_node->children_[0]) ||
-        OB_UNLIKELY(first->type_ != T_INT) ||
-        OB_UNLIKELY(first->value_ < 0 || first->value_ > 2)) {
-      ret = OB_ERR_UNEXPECTED;
-    } else if (first->value_ == 0) {
-      for_all_conf = FOR_ALL;
-    } else if (first->value_ == 1) {
-      for_all_conf = FOR_INDEXED;
-    } else if (first->value_ == 2) {
-      for_all_conf = FOR_HIDDEN;
-    }
-    if (OB_SUCC(ret) && NULL != for_all_node->children_[1]) {
-      if (OB_FAIL(parse_size_clause(for_all_node->children_[1], size_conf))) {
-      } else {
-        use_size_auto = size_conf.is_auto();
-        
-      }
-    }
-    for (int64_t i = 0; OB_SUCC(ret) && i < column_params.count(); ++i) {
-      ObColumnStatParam &col_param = column_params.at(i);
-      if (!is_match_column_option(col_param, for_all_conf)) {
-        // do nothing
-      } else if (!col_param.is_valid_opt_col() || col_param.is_text_column()) {
-        // do nothing
-      } else if (OB_FAIL(compute_bucket_num(column_params.at(i), size_conf))) {
-      }
+  MethodOptColConf for_all_conf = FOR_ALL;
+  MethodOptSizeConf size_conf;
+  switch (peg::statistics_scope(clause)) {
+    case peg::StatisticsScope::All: for_all_conf = FOR_ALL; break;
+    case peg::StatisticsScope::Indexed: for_all_conf = FOR_INDEXED; break;
+    case peg::StatisticsScope::Hidden: for_all_conf = FOR_HIDDEN; break;
+    default: ret = OB_INVALID_ARGUMENT; break;
+  }
+  if (OB_SUCC(ret) && OB_FAIL(parse_size_clause(clause, size_conf))) {
+  } else if (OB_SUCC(ret)) {
+    use_size_auto = size_conf.is_auto();
+  }
+  for (int64_t i = 0; OB_SUCC(ret) && i < column_params.count(); ++i) {
+    ObColumnStatParam &col_param = column_params.at(i);
+    if (!is_match_column_option(col_param, for_all_conf)) {
+    } else if (!col_param.is_valid_opt_col() || col_param.is_text_column()) {
+    } else if (OB_FAIL(compute_bucket_num(col_param, size_conf))) {
     }
   }
   return ret;
 }
 
-int ObDbmsStats::parser_for_columns_clause(const ParseNode *for_col_node,
+int ObDbmsStats::parser_for_columns_clause(const peg::Node &clause,
                                            ObIArray<ObColumnStatParam> &column_params,
                                            ObIArray<ObString> &record_cols)
 {
   int ret = OB_SUCCESS;
-  if (OB_ISNULL(for_col_node) ||
-      OB_UNLIKELY(for_col_node->type_ != T_FOR_COLUMNS || for_col_node->num_child_ < 1)) {
-    ret = OB_INVALID_ARGUMENT;
-  } else {
-    MethodOptSizeConf default_size_conf;
-    for (int64_t i = 0; OB_SUCC(ret) && i < for_col_node->num_child_; ++i) {
-      ParseNode *for_col_item = NULL;
-      ObSEArray<ObString, 4> for_col_list;
-      MethodOptSizeConf size_conf(default_size_conf);
-      if (OB_ISNULL(for_col_item = for_col_node->children_[i]) ||
-          OB_UNLIKELY(for_col_item->type_ != T_FOR_COLUMN_ITEM || for_col_item->num_child_ != 2)) {
-        ret = OB_ERR_UNEXPECTED;
-      } else if (NULL == for_col_item->children_[0]) {
-        if (i == 0) {
-          if (NULL == for_col_item->children_[1]) {
-            /*do nothing*/
-          } else if (OB_FAIL(parse_size_clause(for_col_item->children_[1], default_size_conf))) {
-          } else {/*do nothing*/}
-        } else {
-          ret = OB_ERR_PARSER_SYNTAX;
-        }
-      } else if (OB_UNLIKELY(T_EXTENSION == for_col_item->children_[0]->type_)) {
-        ret = OB_NOT_SUPPORTED;
-        LOG_USER_ERROR(OB_NOT_SUPPORTED, "gather stats for multi columns");
-      } else if (OB_FAIL(parse_for_columns(for_col_item->children_[0],
-                                           column_params,
-                                           for_col_list,
-                                           record_cols))) {
-      } else if (NULL == for_col_item->children_[1]) {
-        if (i < for_col_node->num_child_ - 1) {
-          ParseNode *tmp_for_col_item = NULL;
-           if (OB_ISNULL(tmp_for_col_item = for_col_node->children_[i + 1]) ||
-               OB_UNLIKELY(tmp_for_col_item->type_ != T_FOR_COLUMN_ITEM ||
-                           tmp_for_col_item->num_child_ != 2)) {
-            ret = OB_ERR_UNEXPECTED;
-          } else if (tmp_for_col_item->children_[0] != NULL) {
-            /*do nothing*/
-          } else if (OB_FAIL(parse_size_clause(tmp_for_col_item->children_[1], size_conf))) {
-          } else {
-            ++ i;
-          }
-        }
-      } else if (OB_FAIL(parse_size_clause(for_col_item->children_[1], size_conf))) {
-      } else {/*do nothing*/}
-      for (int64_t j = 0; OB_SUCC(ret) && j < column_params.count(); ++j) {
-        ObColumnStatParam &col_param = column_params.at(j);
-        if (!is_match_column_option(col_param, for_col_list)) {
-          // do nothing
-        } else if (!col_param.is_valid_opt_col()) {
-          // do nothing
-        } else if (OB_FAIL(compute_bucket_num(column_params.at(j), size_conf))) {
-        }
+  MethodOptSizeConf default_size_conf;
+  const auto columns = peg::statistics_columns(clause);
+  for (size_t i = 0; OB_SUCC(ret) && i < columns.size(); ++i) {
+    const auto &column = columns[i];
+    ObSEArray<ObString, 4> for_col_list;
+    MethodOptSizeConf size_conf(default_size_conf);
+    if (peg::statistics_column_kind(column) == peg::StatisticsColumnKind::Default) {
+      if (i == 0) {
+        ret = parse_size_clause(column, default_size_conf);
+      } else {
+        ret = OB_ERR_PARSER_SYNTAX;
+      }
+    } else if (peg::statistics_column_kind(column) == peg::StatisticsColumnKind::Extension) {
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "gather stats for multi columns");
+    } else if (OB_FAIL(parse_for_columns(column, column_params, for_col_list, record_cols))) {
+    } else if (peg::statistics_size(column) != peg::StatisticsSizeKind::Omitted) {
+      ret = parse_size_clause(column, size_conf);
+    } else if (i + 1 < columns.size() &&
+               peg::statistics_column_kind(columns[i + 1]) == peg::StatisticsColumnKind::Default) {
+      if (OB_FAIL(parse_size_clause(columns[i + 1], size_conf))) {
+      } else {
+        ++i;
+      }
+    }
+    for (int64_t j = 0; OB_SUCC(ret) && j < column_params.count(); ++j) {
+      ObColumnStatParam &col_param = column_params.at(j);
+      if (!is_match_column_option(col_param, for_col_list)) {
+      } else if (!col_param.is_valid_opt_col()) {
+      } else if (OB_FAIL(compute_bucket_num(col_param, size_conf))) {
       }
     }
   }
@@ -4092,56 +4136,58 @@ bool ObDbmsStats::is_match_column_option(ObColumnStatParam &param,
 }
 
 //specify number of histogram buckets. must be in the range [1,2048].
-int ObDbmsStats::parse_size_clause(const ParseNode *node, MethodOptSizeConf &size_opt)
+int ObDbmsStats::parse_size_clause(const peg::Node &clause, MethodOptSizeConf &size_opt)
 {
   int ret = OB_SUCCESS;
+  const auto kind = peg::statistics_size(clause);
   int64_t value = 0;
-  if (OB_ISNULL(node)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (node->type_ != T_INT && node->type_ != T_NUMBER) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (node->type_ == T_INT) {
-    value = node->value_;
-  } else {
-    number::ObNumber nmb;
-    int16_t precision = PRECISION_UNKNOWN_YET;
-    int16_t scale = SCALE_UNKNOWN_YET;
-    ObArenaAllocator calc_buf(ObModIds::OB_SQL_PARSER);
-    if (OB_FAIL(nmb.from(node->str_value_, static_cast<int32_t>(node->str_len_),
-                         calc_buf, &precision, &scale))) {
-      if (OB_INTEGER_PRECISION_OVERFLOW == ret) {
-      } else if (OB_NUMERIC_OVERFLOW == ret) {
-        LOG_WARN("numeric overflow");
-      } else {
-      }
-    } else if (OB_FAIL(nmb.extract_valid_int64_with_round(value))) {
-    } else {/*do nothing*/}
-  }
-  if (OB_SUCC(ret)) {
-    if (node->reserved_ == 1 && (value < 1 || value > 2048)) {
-       ret = OB_ERR_INVALID_SIZE_SPECIFIED;
+  if (kind == peg::StatisticsSizeKind::Count) {
+    const auto literal = peg::expression_literal(peg::statistics_bucket_count(clause));
+    if (literal.kind == peg::LiteralKind::Integer) {
+      value = literal.integer;
+    } else if (literal.kind != peg::LiteralKind::Decimal) {
+      ret = OB_INVALID_ARGUMENT;
     } else {
-      size_opt.mode_ = node->reserved_;
-      size_opt.val_ = value;
+      number::ObNumber nmb;
+      int16_t precision = PRECISION_UNKNOWN_YET;
+      int16_t scale = SCALE_UNKNOWN_YET;
+      ObArenaAllocator calc_buf(ObModIds::OB_SQL_PARSER);
+      if (OB_FAIL(nmb.from(syntax_text(literal.text).ptr(), static_cast<int32_t>(literal.text.size()),
+                           calc_buf, &precision, &scale))) {
+      } else if (OB_FAIL(nmb.extract_valid_int64_with_round(value))) {
+      }
+    }
+    if (OB_SUCC(ret)) {
+      if (value < 1 || value > 2048) {
+        ret = OB_ERR_INVALID_SIZE_SPECIFIED;
+      } else {
+        size_opt.set_manual(value);
+      }
+    }
+  } else if (kind != peg::StatisticsSizeKind::Omitted) {
+    size_opt.mode_ = 0;
+    switch (kind) {
+      case peg::StatisticsSizeKind::Auto: size_opt.val_ = 0; break;
+      case peg::StatisticsSizeKind::Repeat: size_opt.val_ = 1; break;
+      case peg::StatisticsSizeKind::SkewOnly: size_opt.val_ = 2; break;
+      default: ret = OB_ERR_UNEXPECTED; break;
     }
   }
   return ret;
 }
 
-int ObDbmsStats::parse_for_columns(const ParseNode *node,
+int ObDbmsStats::parse_for_columns(const peg::Node &column,
                                    const ObIArray<ObColumnStatParam> &column_params,
                                    common::ObIArray<ObString> &cols,
                                    common::ObIArray<ObString> &record_cols)
 {
   int ret = OB_SUCCESS;
   cols.reuse();
-  if (OB_ISNULL(node) ||
-      OB_UNLIKELY(node->type_ != T_COLUMN_REF || node->num_child_ != 3) ||
-      OB_ISNULL(node->children_[1])) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(check_is_valid_col(node->children_[1]->str_value_, column_params, record_cols))) {
-  } else if (OB_FAIL(cols.push_back(node->children_[1]->str_value_))) {
-  } else if (OB_FAIL(record_cols.push_back(node->children_[1]->str_value_))) {
+  const auto name = peg::statistics_column_name(column);
+  const ObString column_name(syntax_text(name));
+  if (OB_FAIL(check_is_valid_col(column_name, column_params, record_cols))) {
+  } else if (OB_FAIL(cols.push_back(column_name))) {
+  } else if (OB_FAIL(record_cols.push_back(column_name))) {
   }
   return ret;
 }
@@ -4546,37 +4592,6 @@ int ObDbmsStats::check_statistic_table_writeable(sql::ObExecContext &ctx)
   return ret;
 }
 
-//Maybe following code will be useful in the future, keep it temporarily.
-//gather granularity depending on partition type
-// int ObDbmsStats::set_default_gather_granularity(share::schema::ObPartitionLevel part_level,
-//                                                 bool &need_global,
-//                                                 bool &need_approx_global,
-//                                                 bool &need_part,
-//                                                 bool &need_subpart)
-// {
-//   int ret = OB_SUCCESS;
-//   if (part_level == share::schema::PARTITION_LEVEL_ZERO) {
-//     need_global = true;
-//     need_approx_global = false;
-//     need_part = false;
-//     need_subpart = false;
-//   } else if (part_level == share::schema::PARTITION_LEVEL_ONE) {
-//     need_global = false;
-//     need_approx_global = true;
-//     need_part = true;
-//     need_subpart = false;
-//   } else if (part_level == share::schema::PARTITION_LEVEL_TWO) {
-//     need_global = false;
-//     need_approx_global = true;
-//     need_part = false;
-//     need_subpart = true;
-//   } else {
-//     ret = OB_ERR_UNEXPECTED;
-//     LOG_WARN("get unexpected error, expected valid part level", K(part_level));
-//   }
-//   return ret;
-// }
-
 int ObDbmsStats::parse_column_info(sql::ObExecContext &ctx,
                                    const ObObjParam &column_name,
                                    ObTableStatParam &param)
@@ -4722,6 +4737,9 @@ int ObDbmsStats::get_all_table_ids_in_database(ObExecContext &ctx,
                                                 stat_param.db_id_))) {
       } else if (OB_UNLIKELY(OB_INVALID_ID == stat_param.db_id_)) {
         ret = OB_TABLE_NOT_EXIST;
+      } else if (OB_FAIL(ObPrivilegeCheck::check_maintenance_priv(
+                     *ctx.get_sql_ctx(), stat_param.db_name_, ObString(),
+                     OB_PRIV_SELECT | OB_PRIV_INSERT))) {
       } else if (OB_FAIL(schema_guard->get_table_schemas_in_database(stat_param.db_id_,
                                                                      table_schemas))) {
       } else {
@@ -5397,17 +5415,15 @@ int ObDbmsStats::get_index_schema(sql::ObExecContext &ctx,
   int ret = OB_SUCCESS;
   share::schema::ObSchemaGetterGuard *schema_guard = ctx.get_virtual_table_ctx().schema_guard_;
   index_schema = NULL;
-  SMART_VAR(uint64_t[OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1], index_tids) {
-  int64_t index_aux_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1;
+  ObSEArray<uint64_t, 8> index_tids;
   if (OB_ISNULL(schema_guard)) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(ObDbmsStatsUtils::get_table_index_infos(ctx.get_virtual_table_ctx().schema_guard_,
                                                              data_table_id,
-                                                             index_tids,
-                                                             index_aux_count))) {
+                                                             index_tids))) {
   } else {
     bool found_it = false;
-    for (int64_t i = 0; OB_SUCC(ret) && !found_it && i < index_aux_count; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && !found_it && i < index_tids.count(); ++i) {
       const share::schema::ObTableSchema *cur_index_schema = NULL;
       ObString cur_index_name;
       if (index_tids[i] == data_table_id) {
@@ -5435,7 +5451,6 @@ int ObDbmsStats::get_index_schema(sql::ObExecContext &ctx,
       LOG_USER_ERROR(OB_TABLE_NOT_EXIST, helper.convert(index_name), helper.convert(index_name));
     }
   }
-  } // smart var
   return ret;
 }
 
@@ -6018,20 +6033,26 @@ int ObDbmsStats::async_gather_table_stats(sql::ObExecContext &ctx,
   if (OB_ISNULL(session)) {
     ret = OB_ERR_UNEXPECTED;
   } else {
-    const int64_t max_slice_cnt = 2000;  // maximum tables we can async gather stats at each iteration
+    int64_t max_slice_cnt = 2000;  // maximum tablets we can async gather stats at each iteration
     const int64_t MAX_BATCH = 3; 
+    const int64_t simulated_slice_cnt =
+        -EVENT_CALL(EventTable::EN_ASYNC_GATHER_MAX_SLICE_CNT);
+    if (simulated_slice_cnt > 0) {
+      max_slice_cnt = simulated_slice_cnt;
+    }
     ObSEArray<AsyncStatTable, 16> async_stat_tables;
     int64_t total_part_cnt = 0;
     int64_t batch = 0;
-    
     int64_t last_table_id = 0;
     int64_t last_tablet_id = 0;
+    const int64_t initial_failed_count = task_info.failed_count_;
     do {
       async_stat_tables.reuse();
       total_part_cnt = 0;
       if (OB_FAIL(THIS_WORKER.check_status())) {
       } else if (OB_FAIL(ObBasicStatsEstimator::get_async_gather_stats_tables(ctx,
                                                                               max_slice_cnt,
+                                                                              true,
                                                                               last_table_id,
                                                                               last_tablet_id,
                                                                               total_part_cnt,
@@ -6046,7 +6067,10 @@ int ObDbmsStats::async_gather_table_stats(sql::ObExecContext &ctx,
         }
       }
       batch++;
-    } while (OB_SUCC(ret) && total_part_cnt == max_slice_cnt && batch < MAX_BATCH);
+    } while (OB_SUCC(ret)
+             && task_info.failed_count_ == initial_failed_count
+             && total_part_cnt == max_slice_cnt
+             && batch < MAX_BATCH);
   }
   return ret;
 }
@@ -6322,36 +6346,6 @@ int ObDbmsStats::gather_table_stats_by_parts(ObExecContext &ctx,
     if (OB_FAIL(failed_part_ids.assign(running_monitor.failed_part_ids_))) {
     }
     ret = temp_ret;
-  }
-  return ret;
-}
-
-int ObDbmsStats::collect_executed_part_ids(const ObTableStatParam &stat_param,
-                                           ObSEArray<int64_t, 4> &part_ids)
-{
-  int ret = OB_SUCCESS;
-  if (OB_SUCC(ret) && stat_param.subpart_stat_param_.need_modify_) {  // process subpart stats
-    for (int64_t i = 0; OB_SUCC(ret) && i < stat_param.subpart_infos_.count(); i++) {
-      PartInfo part = stat_param.subpart_infos_.at(i);
-      if (OB_FAIL(part_ids.push_back(part.part_id_))) {
-      }
-    }
-  }
-  if (OB_SUCC(ret) && stat_param.part_stat_param_.need_modify_) {  // process part stats
-    for (int64_t i = 0; OB_SUCC(ret) && i < stat_param.part_infos_.count(); i++) {
-      PartInfo part = stat_param.part_infos_.at(i);
-      if (OB_FAIL(part_ids.push_back(part.part_id_))) {
-      }
-    }
-    for (int64_t i = 0; OB_SUCC(ret) && i < stat_param.approx_part_infos_.count(); i++) {
-      PartInfo part = stat_param.approx_part_infos_.at(i);
-      if (OB_FAIL(part_ids.push_back(part.part_id_))) {
-      }
-    }
-  }
-  if (OB_SUCC(ret) && stat_param.global_stat_param_.need_modify_) {  // process part stats
-    if (OB_FAIL(part_ids.push_back(stat_param.global_part_id_))) {
-    }
   }
   return ret;
 }

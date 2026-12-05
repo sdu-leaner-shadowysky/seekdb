@@ -15,7 +15,7 @@
  */
 
 #define USING_LOG_PREFIX SQL_DAS
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "sql/das/iter/ob_das_global_lookup_iter.h"
 #include "sql/das/iter/ob_das_merge_iter.h"
 #include "sql/das/ob_das_attach_define.h"
@@ -142,24 +142,6 @@ int ObDASGlobalLookupIter::add_rowkey()
     } else if (OB_FAIL(scan_param.key_ranges_.push_back(lookup_range))) {
     } else {
       scan_param.is_get_ = true;
-    }
-  }
-
-  return ret;
-}
-
-int ObDASGlobalLookupIter::add_rowkeys(int64_t count)
-{
-  int ret = OB_SUCCESS;
-  if (OB_ISNULL(eval_ctx_)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else {
-    ObEvalCtx::BatchInfoScopeGuard batch_info_guard(*eval_ctx_);
-    batch_info_guard.set_batch_size(count);
-    for(int i = 0; OB_SUCC(ret) && i < count; i++) {
-      batch_info_guard.set_batch_idx(i);
-      if(OB_FAIL(add_rowkey())) {
-      }
     }
   }
 

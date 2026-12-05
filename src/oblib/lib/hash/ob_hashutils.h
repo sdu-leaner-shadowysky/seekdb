@@ -18,10 +18,10 @@
 #define  OCEANBASE_LIB_HASH_OB_HASHUTILS_
 
 #include <stdlib.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <errno.h>
-#include <pthread.h>
 #ifndef _WIN32
 #include <sys/time.h>
 #else
@@ -51,9 +51,14 @@ inline int gettimeofday(struct timeval* tp, void* tzp) {
   return 0;
 }
 #endif
+#include "lib/lock/mutex.h"
+#include "lib/lock/cond.h"
+#include "lib/lock/ob_rwlock.h"
 #include <algorithm>
 #include <typeinfo>
+#include <type_traits>
 #include "lib/utility/ob_platform_utils.h"  // Platform compatibility layer (includes spinlock compat)
+#include "lib/utility/ob_utility.h"
 #include "lib/utility/utility.h"
 #include "lib/oblog/ob_log.h"
 #include "lib/hash_func/murmur_hash.h"
@@ -82,25 +87,7 @@ inline int gettimeofday(struct timeval* tp, void* tzp) {
   }
 #endif
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-struct _ParseNode;
-extern uint64_t parsenode_hash(const _ParseNode *node, int *ret);
-extern bool parsenode_equal(const _ParseNode *node1, const _ParseNode *node2, int *ret);
-#ifdef __cplusplus
-}
-#endif
 
-// Helper functions to initialize pthread types dynamically.
-// On macOS, pthread types need explicit initialization (memset is not sufficient).
-// These are now available on all platforms for consistency.
-inline void init_hash_lock(pthread_rwlock_t &lock) { pthread_rwlock_init(&lock, NULL); }
-inline void init_hash_lock(pthread_mutex_t &lock) { pthread_mutex_init(&lock, NULL); }
-template <typename T> inline void init_hash_lock(T &lock) { (void)lock; }
-
-inline void init_hash_cond(pthread_cond_t &cond) { pthread_cond_init(&cond, NULL); }
-template <typename T> inline void init_hash_cond(T &cond) { (void)cond; }
 
 namespace oceanbase
 {
@@ -108,6 +95,94 @@ namespace common
 {
 namespace hash
 {
+
+template <typename Key, typename Node>
+int find_chained_hash_node(const bool inited, const Key &key, Node *head, Node *&node)
+{
+  node = nullptr;
+  if (!inited) {
+    return OB_NOT_INIT;
+  }
+  for (Node *cur = head; nullptr != cur; cur = cur->next_) {
+    if (cur->key_ == key) {
+      node = cur;
+      break;
+    }
+  }
+  return OB_SUCCESS;
+}
+
+template <typename Key, typename Node, typename Value>
+int insert_chained_hash_node(
+    const bool inited, const Key &key, const Value &value, ObIAllocator &allocator, Node *&bucket)
+{
+  int ret = OB_SUCCESS;
+  Node *node = nullptr;
+  if (OB_FAIL(find_chained_hash_node(inited, key, bucket, node))) {
+  } else if (nullptr != node) {
+    ret = OB_HASH_EXIST;
+  } else if (OB_ISNULL(node = static_cast<Node *>(allocator.alloc(sizeof(Node))))) {
+    ret = OB_ALLOCATE_MEMORY_FAILED;
+  } else {
+    node->key_ = key;
+    node->value_ = value;
+    node->next_ = bucket;
+    bucket = node;
+  }
+  return ret;
+}
+
+template <typename Key, typename Node, typename Value>
+int get_chained_hash_value(const bool inited, const Key &key, Node *bucket, Value &value)
+{
+  int ret = OB_SUCCESS;
+  Node *node = nullptr;
+  if (OB_FAIL(find_chained_hash_node(inited, key, bucket, node))) {
+  } else if (nullptr == node) {
+    ret = OB_HASH_NOT_EXIST;
+  } else {
+    value = node->value_;
+  }
+  return ret;
+}
+inline int init_hash_sync(ob_pthread_spinlock_t &value) { return ob_pthread_spin_init(&value, PTHREAD_PROCESS_PRIVATE); }
+inline void destroy_hash_sync(ob_pthread_spinlock_t &value) { ob_pthread_spin_destroy(&value); }
+template <typename T> inline int init_hash_sync(T &) { return 0; }
+template <typename T> inline void destroy_hash_sync(T &) {}
+
+template <typename T>
+class HashSyncIniter
+{
+public:
+  explicit HashSyncIniter(T &value) : initialized_(0 == init_hash_sync(value)) {}
+  bool lock_succ() const { return initialized_; }
+private:
+  bool initialized_;
+};
+
+template <typename T, typename Initer = HashSyncIniter<T> >
+class HashSync
+{
+public:
+  HashSync() : value_(), initialized_(Initer(value_).lock_succ()) {}
+  ~HashSync()
+  {
+    if (initialized_) {
+      destroy_hash_sync(value_);
+    }
+  }
+  bool is_initialized() const { return initialized_; }
+  T &get()
+  {
+    abort_unless(initialized_);
+    return value_;
+  }
+private:
+  T value_;
+  bool initialized_;
+  DISALLOW_COPY_AND_ASSIGN(HashSync);
+};
+
 /**
  * Discard error code alias, please use the OB_HASH_XXX macros directly.
  *
@@ -133,9 +208,9 @@ enum
 class SpinLocker
 {
 public:
-  explicit SpinLocker(pthread_spinlock_t &spin) : succ_(false), spin_(NULL)
+  explicit SpinLocker(ob_pthread_spinlock_t &spin) : succ_(false), spin_(NULL)
   {
-    int pret = pthread_spin_lock(&spin);
+    int pret = ob_pthread_spin_lock(&spin);
     if (0 != pret) {
       HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "lock spin fail errno=%u", pret);
     } else {
@@ -147,7 +222,7 @@ public:
   ~SpinLocker()
   {
     if (NULL != spin_) {
-      pthread_spin_unlock(spin_);
+      ob_pthread_spin_unlock(spin_);
       //HASH_WRITE_LOG(HASH_DEBUG, "unlock spin succ spin=%p", spin_);
     }
   }
@@ -159,28 +234,22 @@ private:
   SpinLocker() {}
 private:
   bool succ_;
-  pthread_spinlock_t *spin_;
+  ob_pthread_spinlock_t *spin_;
 };
 
 class MutexLocker
 {
 public:
-  explicit MutexLocker(pthread_mutex_t &mutex) : succ_(false), mutex_(NULL)
+  explicit MutexLocker(obutil::Mutex &mutex) : succ_(false), mutex_(NULL)
   {
-    int pret = pthread_mutex_lock(&mutex);
-    if (0 != pret) {
-      HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "lock mutex fail errno=%u", pret);
-    } else {
-      //HASH_WRITE_LOG(HASH_DEBUG, "lock mutex succ mutex=%p", &mutex);
-      mutex_ = &mutex;
-      succ_ = true;
-    }
+    mutex.lock();
+    mutex_ = &mutex;
+    succ_ = true;
   }
   ~MutexLocker()
   {
     if (NULL != mutex_) {
-      (void)pthread_mutex_unlock(mutex_);
-      //HASH_WRITE_LOG(HASH_DEBUG, "unlock mutex succ mutex=%p", mutex_);
+      mutex_->unlock();
     }
   }
   bool lock_succ() const
@@ -191,7 +260,7 @@ private:
   MutexLocker() {}
 private:
   bool succ_;
-  pthread_mutex_t *mutex_;
+  obutil::Mutex *mutex_;
 };
 
 class MutexWaiter
@@ -199,9 +268,17 @@ class MutexWaiter
 public:
   MutexWaiter() {}
   ~MutexWaiter() {}
-  int operator()(pthread_cond_t &cond, pthread_mutex_t &lock, struct timespec &ts)
+  int operator()(obutil::Cond &cond, obutil::Mutex &lock, struct timespec &ts)
   {
-    return pthread_cond_timedwait(&cond, &lock, &ts);
+    struct timeval now_tv;
+    (void)gettimeofday(&now_tv, NULL);
+    const int64_t abs_us = (int64_t)ts.tv_sec * 1000000 + (int64_t)ts.tv_nsec / 1000;
+    const int64_t now_us = (int64_t)now_tv.tv_sec * 1000000 + (int64_t)now_tv.tv_usec;
+    int64_t rel_us = abs_us - now_us;
+    if (rel_us < 0) {
+      rel_us = 0;
+    }
+    return cond.timed_wait_us(lock, rel_us);
   }
 };
 
@@ -210,18 +287,19 @@ class MutexBroadCaster
 public:
   MutexBroadCaster() {}
   ~MutexBroadCaster() {}
-  int operator()(pthread_cond_t &cond)
+  int operator()(obutil::Cond &cond)
   {
-    return pthread_cond_broadcast(&cond);
+    cond.broadcast();
+    return 0;
   }
 };
 
 class ReadLocker
 {
 public:
-  explicit ReadLocker(pthread_rwlock_t &rwlock) : succ_(false), rwlock_(NULL)
+  explicit ReadLocker(obsys::ObRWLock &rwlock) : succ_(false), rwlock_(NULL)
   {
-    int pret = pthread_rwlock_rdlock(&rwlock);
+    int pret = rwlock.rlock()->lock();
     if (0 != pret) {
       HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "rdlock rwlock fail errno=%u", pret);
     } else {
@@ -233,7 +311,7 @@ public:
   ~ReadLocker()
   {
     if (NULL != rwlock_) {
-      pthread_rwlock_unlock(rwlock_);
+      (void)rwlock_->rlock()->unlock();
       //HASH_WRITE_LOG(HASH_DEBUG, "unlock rwlock succ rwlock=%p", rwlock_);
     }
   }
@@ -245,15 +323,15 @@ private:
   ReadLocker() {}
 private:
   bool succ_;
-  pthread_rwlock_t *rwlock_;
+  obsys::ObRWLock *rwlock_;
 };
 
 class WriteLocker
 {
 public:
-  explicit WriteLocker(pthread_rwlock_t &rwlock) : succ_(false), rwlock_(NULL)
+  explicit WriteLocker(obsys::ObRWLock &rwlock) : succ_(false), rwlock_(NULL)
   {
-    int pret = pthread_rwlock_wrlock(&rwlock);
+    int pret = rwlock.wlock()->lock();
     if (0 != pret) {
       HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "wrlock wrlock fail errno=%u", pret);
     } else {
@@ -265,7 +343,7 @@ public:
   ~WriteLocker()
   {
     if (NULL != rwlock_) {
-      pthread_rwlock_unlock(rwlock_);
+      (void)rwlock_->wlock()->unlock();
       //HASH_WRITE_LOG(HASH_DEBUG, "unlock rwlock succ rwlock=%p", rwlock_);
     }
   }
@@ -277,33 +355,7 @@ private:
   WriteLocker() {}
 private:
   bool succ_;
-  pthread_rwlock_t *rwlock_;
-};
-
-class RWLockIniter
-{
-public:
-  explicit RWLockIniter(pthread_rwlock_t &rwlock) : succ_(false)
-  {
-    if (0 != pthread_rwlock_init(&rwlock, NULL)) {
-#ifdef _WIN32
-      // Windows PThreads4W: pthread_rwlock_t is a struct pointer, cast to void* for %p
-      HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "init rwlock fail errno=%u rwlock=%p", errno, (void*)&rwlock);
-#else
-      HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "init rwlock fail errno=%u rwlock=%p", errno, &rwlock);
-#endif
-    } else {
-      succ_ = true;
-    }
-  }
-  bool lock_succ() const
-  {
-    return succ_;
-  }
-private:
-  RWLockIniter();
-private:
-  bool succ_;
+  obsys::ObRWLock *rwlock_;
 };
 
 class LatchReadLocker
@@ -431,15 +483,10 @@ private:
 class SpinIniter
 {
 public:
-  explicit SpinIniter(pthread_spinlock_t &spin) : succ_(false)
+  explicit SpinIniter(ob_pthread_spinlock_t &spin) : succ_(false)
   {
-    if (0 != pthread_spin_init(&spin, PTHREAD_PROCESS_PRIVATE)) {
-#ifdef _WIN32
-      // Windows PThreads4W: pthread_spinlock_t is a struct pointer, cast to void* for %p
+    if (0 != ob_pthread_spin_init(&spin, PTHREAD_PROCESS_PRIVATE)) {
       HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "init mutex fail errno=%u spin=%p", errno, (void*)&spin);
-#else
-      HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "init mutex fail errno=%u spin=%p", errno, &spin);
-#endif
     } else {
       succ_ = true;
     }
@@ -457,18 +504,9 @@ private:
 class MutexIniter
 {
 public:
-  explicit MutexIniter(pthread_mutex_t &mutex) : succ_(false)
+  explicit MutexIniter(obutil::Mutex &mutex) : succ_(true)
   {
-    if (0 != pthread_mutex_init(&mutex, NULL)) {
-#ifdef _WIN32
-      // Windows PThreads4W: pthread_mutex_t is a struct pointer, cast to void* for %p
-      HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "init mutex fail errno=%u mutex=%p", errno, (void*)&mutex);
-#else
-      HASH_WRITE_LOG_RET(HASH_WARNING, OB_ERR_SYS, "init mutex fail errno=%u mutex=%p", errno, &mutex);
-#endif
-    } else {
-      succ_ = true;
-    }
+    (void)mutex;
   }
   bool lock_succ() const
   {
@@ -510,6 +548,7 @@ public:
   {
     UNUSED(lock);
   }
+  bool lock_succ() const { return true; }
 private:
   NullIniter();
 };
@@ -517,28 +556,12 @@ private:
 class NullLocker
 {
 public:
-  explicit NullLocker(pthread_mutex_t &mutex)
+  template <typename T>
+  explicit NullLocker(T &)
   {
-    pthread_mutex_t *usr = NULL;
-    usr = &mutex;
-    UNUSED(usr);
-    //HASH_WRITE_LOG(HASH_DEBUG, "nulllocker lock succ mutex=%p", &mutex);
   }
-  explicit NullLocker(NLock &nlock)
-  {
-    NLock *usr = NULL;
-    usr = &nlock;
-    UNUSED(usr);
-    //HASH_WRITE_LOG(HASH_DEBUG, "nulllocker lock succ nlock=%p", &nlock);
-  }
-  ~NullLocker()
-  {
-    //HASH_WRITE_LOG(HASH_DEBUG, "nulllocker unlock succ");
-  }
-  bool lock_succ() const
-  {
-    return true;
-  }
+  ~NullLocker() {}
+  bool lock_succ() const { return true; }
 private:
   NullLocker() {}
 };
@@ -581,14 +604,14 @@ struct LatchReadWriteDefendMode
   typedef NBroadCaster cond_broadcaster;
 };
 
-// On macOS and Windows, pthread_rwlock has known issues that can cause deadlocks or EINVAL.
+// On macOS, pthread_rwlock has known issues that can cause deadlocks or EINVAL.
 // Use mutex-based locking as a safer alternative (sacrifices some read concurrency for stability).
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(__APPLE__)
 struct ReadWriteDefendMode
 {
   typedef MutexLocker readlocker;   // Use mutex for read (safe, but no concurrent reads)
   typedef MutexLocker writelocker;  // Use mutex for write
-  typedef pthread_mutex_t lock_type;
+  typedef obutil::Mutex lock_type;
   typedef NCond cond_type;
   typedef MutexIniter lock_initer;
   typedef NWaiter<lock_type> cond_waiter;
@@ -599,9 +622,9 @@ struct ReadWriteDefendMode
 {
   typedef ReadLocker readlocker;
   typedef WriteLocker writelocker;
-  typedef pthread_rwlock_t lock_type;
+  typedef obsys::ObRWLock lock_type;
   typedef NCond cond_type;
-  typedef RWLockIniter lock_initer;
+  typedef NullIniter lock_initer;
   typedef NWaiter<lock_type> cond_waiter;
   typedef NBroadCaster cond_broadcaster;
 };
@@ -620,7 +643,7 @@ struct SpinMutexDefendMode
 {
   typedef NullLocker readlocker;
   typedef SpinLocker writelocker;
-  typedef pthread_spinlock_t lock_type;
+  typedef ob_pthread_spinlock_t lock_type;
   typedef NCond cond_type;
   typedef SpinIniter lock_initer;
   typedef NWaiter<lock_type> cond_waiter;
@@ -630,8 +653,8 @@ struct MultiWriteDefendMode
 {
   typedef MutexLocker readlocker;
   typedef MutexLocker writelocker;
-  typedef pthread_mutex_t lock_type;
-  typedef pthread_cond_t cond_type;
+  typedef obutil::Mutex lock_type;
+  typedef obutil::Cond cond_type;
   typedef MutexIniter lock_initer;
   typedef MutexWaiter cond_waiter;
   typedef MutexBroadCaster cond_broadcaster;
@@ -726,23 +749,9 @@ struct equal_to <const _key *>
   }
 };
 
-template <>
-struct equal_to <_ParseNode *>
-{
-  bool operator()(_ParseNode *a, _ParseNode *b) const
-  {
-    return parsenode_equal(a, b, NULL);
-  }
-};
 
-template <>
-struct equal_to <const _ParseNode *>
-{
-  bool operator()(const _ParseNode *a, const _ParseNode *b) const
-  {
-    return parsenode_equal(a, b, NULL);
-  }
-};
+
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <class _key>
@@ -815,24 +824,8 @@ struct hash_func <std::pair<uint64_t, uint64_t> >
   }
 };
 
-template <>
-struct hash_func <_ParseNode *>
-{
-  int operator() (const _ParseNode *key, uint64_t &res) const
-  {
-    res = parsenode_hash(key, NULL);
-    return OB_SUCCESS;
-  }
-};
-template <>
-struct hash_func <const _ParseNode *>
-{
-  int operator() (const _ParseNode *key, uint64_t &res) const
-  {
-    res = parsenode_hash(key, NULL);
-    return OB_SUCCESS;
-  }
-};
+
+
 
 #define _HASH_FUNC_SPEC(type) \
   template <> \
@@ -1003,7 +996,7 @@ class BigArrayTemp
   class Block
   {
   public:
-    Block() : array_(NULL), allocer_(NULL) {}
+    Block() : array_(NULL), allocer_(NULL), item_count_(0) {}
     ~Block() { destroy(); }
   public:
     int create(const int64_t array_size, Allocer *allocer)
@@ -1014,28 +1007,31 @@ class BigArrayTemp
       } else if (0 == array_size || NULL == allocer) {
         ret = -1;
       } else if (NULL == (array_ = (T *)allocer->alloc(array_size * sizeof(T)))) {
-        HASH_WRITE_LOG(HASH_WARNING, "alloc fail size=%ld array_size=%ld", array_size * sizeof(T),
+        HASH_WRITE_LOG(HASH_WARNING, "alloc fail size=%" PRId64 " array_size=%" PRId64 "", array_size * sizeof(T),
                        array_size);
         ret = -1;
       } else {
-#if defined(__APPLE__) || defined(_WIN32)
         for (int64_t i = 0; i < array_size; ++i) {
           new (&array_[i]) T();
         }
-#else
-        memset(array_, 0, array_size * sizeof(T));
-#endif
         allocer_ = allocer;
+        item_count_ = array_size;
       }
       return ret;
     }
     void destroy()
     {
       if (NULL != allocer_ && NULL != array_) {
+        if (!std::is_trivially_destructible<T>::value) {
+          for (int64_t i = 0; i < item_count_; ++i) {
+            array_[i].~T();
+          }
+        }
         allocer_->free(array_);
       }
       array_ = NULL;
       allocer_ = NULL;
+      item_count_ = 0;
     }
   public:
     T &operator[](const int64_t pos)
@@ -1051,6 +1047,7 @@ class BigArrayTemp
   private:
     T *array_;
     Allocer *allocer_;
+    int64_t item_count_;
   };
 public:
   typedef BigArrayTag ArrayTag;
@@ -1069,22 +1066,24 @@ public:
     if (0 >= total_size || 0 >= array_size) {
       ret = -1;
     } else if (!is_2exp(array_size)) {
-      HASH_WRITE_LOG(HASH_WARNING, "array_size=%ld invalid,  must be 2exp", array_size);
+      HASH_WRITE_LOG(HASH_WARNING, "array_size=%" PRId64 " invalid,  must be 2exp", array_size);
       ret = -1;
     } else {
       if (INT32_MAX == array_size) {
         blocks_num_ = 1;
         array_size_ = total_size;
       } else {
-        blocks_num_ = upper_align(total_size, array_size) / array_size;
+        blocks_num_ = common::upper_align(total_size, array_size) / array_size;
         array_size_ = array_size;
       }
       if (NULL == (blocks_ = (Block *)allocer_.alloc(blocks_num_ * sizeof(Block)))) {
-        HASH_WRITE_LOG(HASH_WARNING, "alloc blocks fail blocks_num=%ld array_size=%ld", blocks_num_,
+        HASH_WRITE_LOG(HASH_WARNING, "alloc blocks fail blocks_num=%" PRId64 " array_size=%" PRId64 "", blocks_num_,
                        array_size_);
         ret = -1;
       } else {
-        memset(blocks_, 0, blocks_num_ * sizeof(Block));
+        for (int64_t i = 0; i < blocks_num_; ++i) {
+          new (&blocks_[i]) Block();
+        }
         for (int64_t i = 0; i < blocks_num_; i++) {
           if (0 != blocks_[i].create(array_size_, &allocer_)) {
             ret = -1;
@@ -1102,7 +1101,7 @@ public:
   {
     if (NULL != blocks_) {
       for (int64_t i = 0; i < blocks_num_; i++) {
-        blocks_[i].destroy();
+        blocks_[i].~Block();
       }
       allocer_.free(blocks_);
     }
@@ -1125,12 +1124,6 @@ public:
     return blocks_[block_pos][array_pos];
   }
 public:
-  static int64_t upper_align(const int64_t input, const int64_t align)
-  {
-    int64_t ret = input;
-    ret = (input + align - 1) & ~(align - 1);
-    return ret;
-  }
   static bool is_2exp(const int64_t n)
   {
     return !(n & (n - 1));
@@ -1218,20 +1211,12 @@ int do_create(Array &array, const int64_t total_size, const int64_t array_size, 
     ret = OB_ERR_UNEXPECTED;
   } else if (NULL == (array = (Array)alloc.alloc(total_size * item_size))) {
     ret = OB_ALLOCATE_MEMORY_FAILED;
-    _OB_LOG(WARN, "alloc memory failed,size:%ld", total_size * item_size);
+    _OB_LOG(WARN, "alloc memory failed,size:%" PRId64 "", total_size * item_size);
   } else {
-#if defined(__APPLE__) || defined(_WIN32)
-    // On macOS/Windows, we must call constructors to initialize complex types like pthread_rwlock_t
-    // because memset(0) is not sufficient for dynamic initialization.
-    // On Windows PThreads4W, pthread_mutex_t is a pointer and PTHREAD_MUTEX_INITIALIZER is -1 (not 0).
     typedef typename std::remove_pointer<Array>::type ItemType;
     for (int64_t i = 0; i < total_size; ++i) {
       new (&array[i]) ItemType();
     }
-#else
-    //BACKTRACE(WARN, total_size * item_size > 65536, "hashutil create init size=%ld", total_size * item_size);
-    memset(array, 0, total_size * item_size);
-#endif
   }
   return ret;
 }
@@ -1255,21 +1240,28 @@ bool do_inited(const Array &array, NormalPointerTag)
 }
 
 template <class Array, class BucketAllocator>
-void destroy(Array &array, BucketAllocator &alloc)
+void destroy(Array &array, BucketAllocator &alloc, const int64_t item_count)
 {
-  do_destroy(array, typename ArrayTraits<Array>::ArrayTag(), alloc);
+  do_destroy(array, typename ArrayTraits<Array>::ArrayTag(), alloc, item_count);
 }
 
 template <class Array, class BucketAllocator>
-void do_destroy(Array &array, BigArrayTag, BucketAllocator &)
+void do_destroy(Array &array, BigArrayTag, BucketAllocator &, const int64_t item_count)
 {
+  UNUSED(item_count);
   array.destroy();
 }
 
 template <class Array, class BucketAllocator>
-void do_destroy(Array &array, NormalPointerTag, BucketAllocator &alloc)
+void do_destroy(Array &array, NormalPointerTag, BucketAllocator &alloc, const int64_t item_count)
 {
   if (NULL != array) {
+    typedef typename std::remove_pointer<Array>::type ItemType;
+    if (!std::is_trivially_destructible<ItemType>::value) {
+      for (int64_t i = 0; i < item_count; ++i) {
+        array[i].~ItemType();
+      }
+    }
     alloc.free(array);
     array = NULL;
   }
@@ -1386,9 +1378,7 @@ class SimpleAllocer
 public:
   SimpleAllocer() : leak_check_(true), block_remainder_(NULL), block_free_list_(NULL)
                   , blocks_(NULL), nblocks_(0), nblocks_limit_(0)
-  {
-    lock_initer initer(lock_);
-  }
+  {}
   ~SimpleAllocer()
   {
     Block *cur = blocks_;
@@ -1413,7 +1403,11 @@ public:
   int reserve(int64_t node_num)
   {
     int ret = OB_SUCCESS;
-    mutexlocker locker(lock_);
+    if (!lock_.is_initialized()) {
+      HASH_WRITE_LOG_RET(HASH_WARNING, OB_NOT_INIT, "allocator lock is not initialized");
+      return OB_NOT_INIT;
+    }
+    mutexlocker locker(lock_.get());
     int needed = node_num / NODE_NUM;
     while (nblocks_ > needed) {
       Block *next  = blocks_->next;
@@ -1439,7 +1433,11 @@ public:
   T *alloc(TYPES&... args)
   {
     T *ret = NULL;
-    mutexlocker locker(lock_);
+    if (!lock_.is_initialized()) {
+      HASH_WRITE_LOG_RET(HASH_WARNING, OB_NOT_INIT, "allocator lock is not initialized");
+      return NULL;
+    }
+    mutexlocker locker(lock_.get());
     if (NULL != block_free_list_) {
       Block *block = block_free_list_;
       Node *node = block->node_free_list;
@@ -1484,7 +1482,11 @@ public:
   }
   void free(T *data)
   {
-    mutexlocker locker(lock_);
+    if (!lock_.is_initialized()) {
+      HASH_WRITE_LOG_RET(HASH_WARNING, OB_NOT_INIT, "allocator lock is not initialized");
+      return;
+    }
+    mutexlocker locker(lock_.get());
     if (NULL == data) {
       HASH_WRITE_LOG_RET(HASH_WARNING, OB_INVALID_ARGUMENT, "invalid param null pointer");
     } else {
@@ -1572,7 +1574,7 @@ private:
   Block *blocks_;
   int64_t nblocks_;
   int64_t nblocks_limit_;
-  lock_type lock_;
+  HashSync<lock_type, lock_initer> lock_;
   Allocer allocer_;
 };
 }

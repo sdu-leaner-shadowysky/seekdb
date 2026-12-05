@@ -30,7 +30,12 @@ namespace oceanbase
 {
 namespace standby
 {
+class IStandbyHost;
 struct StandbyConfig;
+}
+namespace storage
+{
+class ObLSMeta;
 }
 namespace restore
 {
@@ -48,10 +53,10 @@ public:
       common::ObInOutBandwidthThrottle *bandwidth_throttle,
       const standby::StandbyConfig &config);
   const standby::StandbyConfig &get_config() const { return *config_; }
-  int check_restore_precondition();
+  int check_restore_precondition(const standby::IStandbyHost &host);
   int init_for_ls_view();
   int fetch_next_tablet_info(obcall::ObCopyTabletInfo &tablet_info);
-  int fetch_ls_meta(ObLSMeta &ls_meta, share::SCN &physical_checkpoint_scn);
+  int fetch_ls_meta(storage::ObLSMeta &ls_meta, share::SCN &physical_checkpoint_scn);
   int init_for_build_tablets_sstable_info(const common::ObIArray<ObTabletHandle> &tablet_handle_array);
   int fetch_next_tablet_sstable_header(obcall::ObCopyTabletSSTableHeader &copy_header);
   int fetch_next_sstable_meta(obcall::ObCopyTabletSSTableInfo &sstable_info);
@@ -66,8 +71,6 @@ public:
       const share::SCN &backfill_tx_scn,
       const int64_t data_version);
   int fetch_next_macro_block(storage::ObICopyMacroBlockReader::CopyMacroBlockReadData &read_data);
-  int init_for_fetch_tablet_meta(const common::ObIArray<common::ObTabletID> &tablet_id_array);
-  int fetch_tablet_meta(obcall::ObCopyTabletInfo &tablet_info);
   TO_STRING_KV(K_(is_inited), K_(task_id), K_(src));
 private:
   int create_ctx_(const ObRestoreHelperCtxType ctx_type);

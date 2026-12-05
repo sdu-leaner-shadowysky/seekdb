@@ -15,7 +15,7 @@
  */
 
 #define USING_LOG_PREFIX TRANS
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_trans_ctx.h"
 #include "ob_trans_service.h"
 
@@ -217,16 +217,6 @@ int ObTransCtx::prepare_commit_cb_for_role_change_(const int cb_ret, ObTxCommitC
     cb_list = &commit_cb_;
   }
   return ret;
-}
-
-void ObTransCtx::generate_request_id_()
-{
-  const int64_t request_id = ObClockGenerator::getClock();
-  if (OB_INVALID_TIMESTAMP == request_id_ || request_id > request_id_) {
-    request_id_ = request_id;
-  } else {
-    ++request_id_;
-  }
 }
 
 int ObTransCtx::register_timeout_task_(const int64_t interval_us)

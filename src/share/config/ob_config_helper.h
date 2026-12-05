@@ -70,26 +70,6 @@ private:
   DISALLOW_COPY_AND_ASSIGN(ObConfigWriteThrottleTriggerIntChecker);
 };
 
-//only used for RS checking
-class ObConfigLogDiskLimitThresholdIntChecker
-{
-public:
-  static bool check(const obcall::ObAdminSetConfigItem &t);
-private:
-  static int64_t get_log_disk_throttling_percentage_();
-  DISALLOW_COPY_AND_ASSIGN(ObConfigLogDiskLimitThresholdIntChecker);
-};
-
-//only used for RS checking
-class ObConfigLogDiskThrottlingPercentageIntChecker
-{
-public:
-  static bool check(const obcall::ObAdminSetConfigItem &t);
-private:
-  static int64_t get_log_disk_utilization_limit_threshold_();
-  DISALLOW_COPY_AND_ASSIGN(ObConfigLogDiskThrottlingPercentageIntChecker);
-};
-
 class ObConfigTabletSizeChecker
   : public ObConfigChecker
 {
@@ -132,17 +112,6 @@ public:
   bool check(const char *text) const;
 private:
   DISALLOW_COPY_AND_ASSIGN(ObConfigTempStoreFormatChecker);
-};
-
-class ObConfigPxBFGroupSizeChecker
-  : public ObConfigChecker
-{
-public:
-  ObConfigPxBFGroupSizeChecker() {}
-  virtual ~ObConfigPxBFGroupSizeChecker() {}
-  bool check(const char *text) const;
-private:
-  DISALLOW_COPY_AND_ASSIGN(ObConfigPxBFGroupSizeChecker);
 };
 
 class ObConfigRowFormatChecker
@@ -195,12 +164,6 @@ private:
   DISALLOW_COPY_AND_ASSIGN(ObConfigWorkAreaPolicyChecker);
 };
 
-class ObParallelDDLControlChecker : public ObConfigChecker
-{
-public:
-  bool check(const char *text) const override;
-};
-
 class MemoryBudgetConfigChecker
   : public ObConfigChecker
 {
@@ -223,18 +186,6 @@ public:
 
 private:
   DISALLOW_COPY_AND_ASSIGN(KVCacheMemoryLimitConfigChecker);
-};
-
-class ObCtxMemoryLimitChecker
-  : public ObConfigChecker
-{
-public:
-  ObCtxMemoryLimitChecker() {}
-  virtual ~ObCtxMemoryLimitChecker() {};
-  bool check(const char *text) const;
-  bool check(const char* str, uint64_t& ctx_id, int64_t& limit) const;
-private:
-  DISALLOW_COPY_AND_ASSIGN(ObCtxMemoryLimitChecker);
 };
 
 class ObConfigEnableDefensiveChecker
@@ -345,29 +296,6 @@ private:
     TIME_DAY = 86400LL * 1000 * 1000,
   };
   DISALLOW_COPY_AND_ASSIGN(ObConfigTimeParser);
-};
-
-class ObCallClientAuthMethodChecker
-  : public ObConfigChecker
-{
-public:
-  ObCallClientAuthMethodChecker() {}
-  virtual ~ObCallClientAuthMethodChecker() {}
-  bool check(const char *text) const;
-private:
-  DISALLOW_COPY_AND_ASSIGN(ObCallClientAuthMethodChecker);
-};
-
-class ObCallServerAuthMethodChecker
-  : public ObConfigChecker
-{
-public:
-  ObCallServerAuthMethodChecker() {}
-  virtual ~ObCallServerAuthMethodChecker() {}
-  bool check(const char *text) const;
-  bool is_valid_server_auth_method(const ObString &str) const;
-private:
-  DISALLOW_COPY_AND_ASSIGN(ObCallServerAuthMethodChecker);
 };
 
 class ObConfigSQLTlsVersionChecker

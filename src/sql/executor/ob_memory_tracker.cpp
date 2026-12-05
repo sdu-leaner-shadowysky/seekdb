@@ -16,9 +16,10 @@
 
 #define USING_LOG_PREFIX LIB
 #include "share/rc/ob_server_runtime.h"
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "sql/executor/ob_memory_tracker.h"
 #include "share/ob_errno.h"
+#include "lib/alloc/alloc_func.h"
 #include "lib/rc/context.h"
 
 using namespace oceanbase::lib;
@@ -27,13 +28,19 @@ thread_local ObMemTracker ObMemTrackerGuard::mem_tracker_;
 
 
 
-void ObMemTrackerGuard::update_mem_limit()
+int64_t ObMemTrackerGuard::get_query_memory_limit()
 {
   const int64_t mem_quota_pct = config::query_memory_limit_percentage();
-  mem_tracker_.cache_mem_limit_ = mem_quota_pct > 0
+  return mem_quota_pct > 0
       ? lib::get_memory_budget() / 100 * mem_quota_pct
       : 0;
 }
+
+void ObMemTrackerGuard::update_mem_limit()
+{
+  mem_tracker_.cache_mem_limit_ = get_query_memory_limit();
+}
+
 int ObMemTrackerGuard::check_status()
 {
   int ret = common::OB_SUCCESS;

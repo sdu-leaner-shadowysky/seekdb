@@ -8,10 +8,15 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "package"))
+import debug_symbols
+from binary_distribution import windows_dependencies
+
 spec = importlib.util.spec_from_file_location("seekdb_package", ROOT / "package/package.py")
 package = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(package)
@@ -72,10 +77,10 @@ def main():
     parser.add_argument("--version", required=True)
     parser.add_argument("--release", type=int, required=True)
     parser.add_argument("--artifacts", type=Path, default=ROOT / "build/bin")
+    parser.add_argument("--dependencies", type=Path, default=ROOT / "deps/3rd")
     parser.add_argument("--dll-dir", type=Path, action="append", default=[],
                         help="additional runtime DLL directories for an external configurator")
     parser.add_argument("--configurator", type=Path)
-    parser.add_argument("--timezone-file", type=Path)
     parser.add_argument("--output", type=Path, default=Path.cwd())
     options = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.\d+)?", options.version) or options.release < 0:
@@ -85,13 +90,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="seekdb-msi-") as temporary:
         work = Path(temporary)
         payload = work / "payload"
-        package.stage(payload, options.artifacts.resolve(), None, "windows",
-                      options.version, str(options.release), timezone=options.timezone_file)
-        configurator = options.configurator
-        if configurator:
-            package.copy(configurator, payload / "bin/seekdbConfigurator.exe", True)
-            runtime_dependencies([payload / "bin/seekdbConfigurator.exe"],
-                                 [payload / "bin"] + options.dll_dir, payload / "bin")
+        package.stage(payload, options.artifacts.resolve(), options.dependencies.resolve(), "windows",
+                      options.version, str(options.release), source_commit=package.current_source_commit())
+        configurator = None
+        if options.configurator:
+            configurator = payload / "bin/seekdbConfigurator.exe"
+            package.copy(options.configurator, configurator, True)
+            runtime_dependencies([configurator], [payload / "bin"] + options.dll_dir, payload / "bin")
+        # The .NET apphost uses Windows' UCRT. The engine and all staged DLLs still require /MT.
+        windows_dependencies([path for path, kind in debug_symbols.native_files(payload) if kind == "pe"],
+                             system_ucrt_binary=configurator)
+        debug_symbols.strip_tree(payload, "windows")
         payload_source(payload, work / "payload.wxs")
         license_text = (ROOT / "LICENSE").read_text().replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
         license_file = work / "LICENSE.rtf"

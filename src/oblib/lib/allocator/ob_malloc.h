@@ -20,76 +20,24 @@
 #include <cstddef>
 #include <cstdlib>
 #include <stdint.h>
+#include "lib/ob_abort.h"
+#include "lib/alloc/alloc_func.h"
 #include "lib/allocator/ob_allocator.h"
 #include "lib/utility/ob_mod_define.h"
 #include "lib/allocator/ob_jemalloc.h"
 #include "lib/allocator/ob_tc_malloc.h"
 #include "lib/time/ob_time_utility.h"
 #include "lib/alloc/ob_malloc_allocator.h"
-#ifdef _WIN32
-namespace oceanbase { namespace common { extern bool g_ob_log_main_entered; } }
-#endif
 
 namespace oceanbase
 {
 namespace common
 {
 
-enum ObMallocBackend : int8_t
-{
-  OB_MALLOC_BACKEND_UNINITIALIZED = -1,
-  OB_MALLOC_BACKEND_OBMALLOC = 0,
-  OB_MALLOC_BACKEND_JEMALLOC,
-  OB_MALLOC_BACKEND_UNKNOWN,
-};
-
-const char *ob_malloc_backend_env_name();
-const char *ob_malloc_backend_name(const ObMallocBackend backend);
-ObMallocBackend parse_ob_malloc_backend(const char *name);
-ObMallocBackend initialize_ob_malloc_backend();
-bool restore_malloc_backend_after_fork();
-extern std::atomic<int8_t> g_ob_malloc_backend;
-#if defined(__APPLE__)
-bool configure_darwin_malloc_zone(const ObMallocBackend backend);
+#if defined(__APPLE__) && defined(OB_HAVE_BUNDLED_JEMALLOC) && !defined(OB_USE_ASAN)
+bool configure_darwin_malloc_zone();
 #endif
 
-inline ObMallocBackend get_ob_malloc_backend()
-{
-  ObMallocBackend backend = static_cast<ObMallocBackend>(
-      g_ob_malloc_backend.load(std::memory_order_relaxed));
-  if (OB_UNLIKELY(OB_MALLOC_BACKEND_UNINITIALIZED == backend)) {
-    backend = initialize_ob_malloc_backend();
-  }
-  return backend;
-}
-
-inline bool is_ob_malloc_backend(const ObMallocBackend backend)
-{
-  return OB_MALLOC_BACKEND_OBMALLOC == backend;
-}
-
-inline bool is_jemalloc_backend(const ObMallocBackend backend)
-{
-  return OB_MALLOC_BACKEND_JEMALLOC == backend;
-}
-
-inline bool is_ob_malloc_backend()
-{
-  return is_ob_malloc_backend(get_ob_malloc_backend());
-}
-
-inline bool is_jemalloc_backend()
-{
-  return is_jemalloc_backend(get_ob_malloc_backend());
-}
-
-#ifdef _WIN32
-// Magic tag placed before every system-malloc'd block during static init.
-// ob_free/ob_realloc check for this tag to distinguish system-allocated
-// memory from OB-allocator-managed memory, avoiding use-after-free if
-// the block is freed after main() enters (when the OB allocator is active).
-static constexpr uint64_t OB_SYS_ALLOC_MAGIC = 0xDEAD5741C0DE5741ULL;
-#endif
 inline void ob_print_mod_memory_usage(bool print_to_std = false,
                                       bool print_glibc_malloc_stats = false)
 {
@@ -99,81 +47,34 @@ inline void ob_print_mod_memory_usage(bool print_to_std = false,
 inline void *ob_malloc(const int64_t nbyte, const ObMemAttr &attr)
 {
   void *ptr = NULL;
-  const ObMallocBackend backend = get_ob_malloc_backend();
-  if (OB_LIKELY(is_ob_malloc_backend(backend))) {
-    auto allocator = lib::ObMallocAllocator::get_instance();
-    if (!OB_ISNULL(allocator)) {
-      ptr = allocator->alloc(nbyte, attr);
-#ifndef _WIN32
-      if (OB_ISNULL(ptr)) {
-        LIB_LOG_RET(WARN, OB_ALLOCATE_MEMORY_FAILED, "allocate memory fail", K(attr), K(nbyte));
-      }
-#endif
-    }
-#ifdef _WIN32
-    else {
-      ptr = ::malloc(nbyte);
-    }
-#endif
-  } else if (OB_LIKELY(is_jemalloc_backend(backend))) {
-    if (OB_LIKELY(nbyte > 0)) {
-      ptr = jemalloc_malloc(static_cast<size_t>(nbyte));
-    }
-    if (OB_ISNULL(ptr)) {
-      LIB_LOG_RET(WARN, OB_ALLOCATE_MEMORY_FAILED, "allocate memory fail", K(attr), K(nbyte));
-    }
+  auto *allocator = lib::ObMallocAllocator::get_instance();
+  if (OB_NOT_NULL(allocator)) {
+    ptr = allocator->alloc(nbyte, attr);
+  }
+  if (OB_ISNULL(ptr)) {
+    LIB_LOG_RET(WARN, OB_ALLOCATE_MEMORY_FAILED,
+                "allocate memory fail", K(attr), K(nbyte));
   }
   return ptr;
 }
 
 inline void ob_free(void *ptr)
 {
-  const ObMallocBackend backend = get_ob_malloc_backend();
-  if (OB_LIKELY(is_ob_malloc_backend(backend))) {
-    if (OB_LIKELY(lib::ObMallocAllocator::is_inited_)) {
-      auto *allocator = lib::ObMallocAllocator::get_instance();
-      abort_unless(!OB_ISNULL(allocator));
-      allocator->free(ptr);
-      ptr = NULL;
-    }
-#ifdef _WIN32
-    else if (ptr != nullptr) {
-      ::free(ptr);
-    }
-#endif
-  } else if (OB_LIKELY(is_jemalloc_backend(backend))) {
-    jemalloc_free(ptr);
-  }
+  auto *allocator = lib::ObMallocAllocator::get_instance();
+  abort_unless(OB_NOT_NULL(allocator));
+  allocator->free(ptr);
 }
 
 inline void *ob_realloc(void *ptr, const int64_t nbyte, const ObMemAttr &attr)
 {
   void *nptr = NULL;
-  const ObMallocBackend backend = get_ob_malloc_backend();
-  if (OB_LIKELY(is_ob_malloc_backend(backend))) {
-    if (OB_LIKELY(lib::ObMallocAllocator::is_inited_)) {
-      auto *allocator = lib::ObMallocAllocator::get_instance();
-      if (!OB_ISNULL(allocator)) {
-        nptr = allocator->realloc(ptr, nbyte, attr);
-#ifndef _WIN32
-        if (OB_ISNULL(nptr)) {
-          LIB_LOG_RET(ERROR, OB_ALLOCATE_MEMORY_FAILED, "allocate memory fail", K(attr), K(nbyte));
-        }
-#endif
-      }
-    }
-#ifdef _WIN32
-    else {
-      nptr = ::realloc(ptr, nbyte);
-    }
-#endif
-  } else if (OB_LIKELY(is_jemalloc_backend(backend))) {
-    if (OB_LIKELY(nbyte >= 0)) {
-      nptr = jemalloc_realloc(ptr, static_cast<size_t>(nbyte));
-    }
-    if (OB_ISNULL(nptr) && nbyte > 0) {
-      LIB_LOG_RET(ERROR, OB_ALLOCATE_MEMORY_FAILED, "allocate memory fail", K(attr), K(nbyte));
-    }
+  auto *allocator = lib::ObMallocAllocator::get_instance();
+  if (OB_NOT_NULL(allocator)) {
+    nptr = allocator->realloc(ptr, nbyte, attr);
+  }
+  if (OB_ISNULL(nptr) && nbyte > 0) {
+    LIB_LOG_RET(ERROR, OB_ALLOCATE_MEMORY_FAILED,
+                "allocate memory fail", K(attr), K(nbyte));
   }
   return nptr;
 }
@@ -212,150 +113,6 @@ public:
 
 private:
   std::atomic<int64_t> live_bytes_;
-};
-
-typedef MemoryUsageTracker *(*MemoryUsageTrackerResolver)(const int64_t ctx_id);
-void set_memory_usage_tracker_resolver(const int64_t ctx_id,
-                                       MemoryUsageTrackerResolver resolver);
-MemoryUsageTracker *resolve_memory_usage_tracker(const int64_t ctx_id);
-
-class TrackedAllocator final : public ObIAllocator
-{
-public:
-  TrackedAllocator()
-    : allocator_(nullptr), tracker_(nullptr), attr_()
-  {}
-
-  TrackedAllocator(ObIAllocator &allocator,
-                   MemoryUsageTracker *tracker,
-                   const ObMemAttr &attr = ObMemAttr())
-    : allocator_(&allocator), tracker_(tracker), attr_(attr)
-  {}
-
-  ~TrackedAllocator() override = default;
-
-  void configure(ObIAllocator &allocator,
-                 MemoryUsageTracker *tracker,
-                 const ObMemAttr &attr)
-  {
-    allocator_ = &allocator;
-    tracker_ = tracker;
-    attr_ = attr;
-  }
-
-  void set_tracker(MemoryUsageTracker *tracker) { tracker_ = tracker; }
-  void set_attr(const ObMemAttr &attr) { attr_ = attr; }
-  bool is_tracking() const { return nullptr != tracker_; }
-  MemoryUsageTracker *get_tracker() const { return tracker_; }
-
-  void *alloc(const int64_t size) override
-  {
-    return alloc(size, attr_);
-  }
-
-  void *alloc(const int64_t size, const ObMemAttr &attr) override
-  {
-    void *ptr = nullptr;
-    if (OB_ISNULL(allocator_)) {
-    } else if (OB_ISNULL(tracker_)) {
-      ptr = allocator_->alloc(size, attr);
-    } else if (size > 0 && size <= INT64_MAX - static_cast<int64_t>(sizeof(Header))) {
-      void *raw_ptr = allocator_->alloc(size + sizeof(Header), attr);
-      if (OB_NOT_NULL(raw_ptr)) {
-        Header *header = new (raw_ptr) Header(tracker_, size);
-        ptr = header + 1;
-        tracker_->alloc(size);
-      }
-    }
-    return ptr;
-  }
-
-  void *realloc(const void *ptr, const int64_t size, const ObMemAttr &attr) override
-  {
-    return realloc_with_attr(const_cast<void *>(ptr), size, attr);
-  }
-
-  void *realloc(void *ptr, const int64_t old_size, const int64_t new_size) override
-  {
-    UNUSED(old_size);
-    return realloc_with_attr(ptr, new_size, attr_);
-  }
-
-  void free(void *ptr) override
-  {
-    if (OB_ISNULL(allocator_) || OB_ISNULL(ptr)) {
-    } else if (OB_ISNULL(tracker_)) {
-      allocator_->free(ptr);
-    } else {
-      Header *header = static_cast<Header *>(ptr) - 1;
-      abort_unless(header->is_valid());
-      MemoryUsageTracker *allocation_tracker = header->tracker_;
-      const int64_t requested_size = header->requested_size_;
-      header->invalidate();
-      allocator_->free(header);
-      allocation_tracker->free(requested_size);
-    }
-  }
-
-  int64_t total() const override { return nullptr != allocator_ ? allocator_->total() : 0; }
-  int64_t used() const override { return nullptr != allocator_ ? allocator_->used() : 0; }
-
-  void *raw_pointer(void *ptr) const
-  {
-    return nullptr != ptr && nullptr != tracker_
-        ? static_cast<void *>(static_cast<Header *>(ptr) - 1)
-        : ptr;
-  }
-
-  static constexpr int64_t header_size() { return sizeof(Header); }
-
-private:
-  struct alignas(std::max_align_t) Header
-  {
-    static constexpr uint64_t MAGIC = 0x545241434b454431ULL;
-    Header(MemoryUsageTracker *tracker, const int64_t requested_size)
-      : magic_(MAGIC), tracker_(tracker), requested_size_(requested_size)
-    {}
-    bool is_valid() const { return MAGIC == magic_ && nullptr != tracker_; }
-    void invalidate() { magic_ = 0; }
-
-    uint64_t magic_;
-    MemoryUsageTracker *tracker_;
-    int64_t requested_size_;
-  };
-
-  void *realloc_with_attr(void *ptr, const int64_t size, const ObMemAttr &attr)
-  {
-    void *new_ptr = nullptr;
-    if (OB_ISNULL(ptr)) {
-      new_ptr = alloc(size, attr);
-    } else if (0 == size) {
-      free(ptr);
-    } else if (OB_ISNULL(allocator_)) {
-    } else if (OB_ISNULL(tracker_)) {
-      new_ptr = allocator_->realloc(ptr, size, attr);
-    } else if (size > 0 && size <= INT64_MAX - static_cast<int64_t>(sizeof(Header))) {
-      Header *old_header = static_cast<Header *>(ptr) - 1;
-      abort_unless(old_header->is_valid());
-      const int64_t old_size = old_header->requested_size_;
-      MemoryUsageTracker *allocation_tracker = old_header->tracker_;
-      void *raw_ptr = allocator_->realloc(old_header, size + sizeof(Header), attr);
-      if (OB_NOT_NULL(raw_ptr)) {
-        Header *new_header = static_cast<Header *>(raw_ptr);
-        new_header->magic_ = Header::MAGIC;
-        new_header->tracker_ = allocation_tracker;
-        new_header->requested_size_ = size;
-        allocation_tracker->adjust(size - old_size);
-        new_ptr = new_header + 1;
-      }
-    }
-    return new_ptr;
-  }
-
-private:
-  ObIAllocator *allocator_;
-  MemoryUsageTracker *tracker_;
-  ObMemAttr attr_;
 };
 
 void *ob_malloc_align(
@@ -418,22 +175,21 @@ typedef ObMalloc ObTCMalloc;
 class MemoryContextMalloc final : public ObIAllocator
 {
 public:
-  explicit MemoryContextMalloc(const ObMemAttr &attr)
-    : allocator_(attr),
+  explicit MemoryContextMalloc(const ObMemAttr &attr, ObIAllocator *backing = nullptr)
+    : attr_(attr),
+      backing_(backing),
       live_bytes_(0)
   {}
   ~MemoryContextMalloc() override = default;
 
   void *alloc(const int64_t size) override
   {
-    void *ptr = allocator_.alloc(size);
-    account_alloc(ptr);
-    return ptr;
+    return alloc(size, attr_);
   }
 
   void *alloc(const int64_t size, const ObMemAttr &attr) override
   {
-    void *ptr = allocator_.alloc(size, attr);
+    void *ptr = nullptr == backing_ ? ob_malloc(size, attr) : backing_->alloc(size, attr);
     account_alloc(ptr);
     return ptr;
   }
@@ -446,23 +202,18 @@ public:
   void *realloc(void *ptr, const int64_t old_size, const int64_t new_size) override
   {
     UNUSED(old_size);
-    if (nullptr != ptr && 0 == new_size) {
-      free(ptr);
-      return nullptr;
-    }
-    const int64_t old_usable_size = usable_size(ptr);
-    void *new_ptr = allocator_.realloc(ptr, old_size, new_size);
-    if (nullptr != new_ptr) {
-      account_realloc(old_usable_size, usable_size(new_ptr));
-    }
-    return new_ptr;
+    return realloc_with_attr(ptr, new_size, attr_);
   }
 
   void free(void *ptr) override
   {
     if (nullptr != ptr) {
       const int64_t allocation_size = usable_size(ptr);
-      allocator_.free(ptr);
+      if (nullptr == backing_) {
+        ob_free(ptr);
+      } else {
+        backing_->free(ptr);
+      }
       live_bytes_.fetch_sub(allocation_size, std::memory_order_relaxed);
     }
   }
@@ -478,7 +229,8 @@ private:
       return nullptr;
     }
     const int64_t old_usable_size = usable_size(ptr);
-    void *new_ptr = allocator_.realloc(ptr, size, attr);
+    void *new_ptr = nullptr == backing_
+        ? ob_realloc(ptr, size, attr) : backing_->realloc(ptr, size, attr);
     if (nullptr != new_ptr) {
       account_realloc(old_usable_size, usable_size(new_ptr));
     }
@@ -503,7 +255,8 @@ private:
   }
 
 private:
-  ObMalloc allocator_;
+  ObMemAttr attr_;
+  ObIAllocator *backing_;
   std::atomic<int64_t> live_bytes_;
 };
 
@@ -551,35 +304,6 @@ private:
   int64_t buf_size_;
   lib::ObLabel label_;
 };
-
-class ObMemBufAllocatorWrapper : public ObIAllocator
-{
-public:
-  ObMemBufAllocatorWrapper(ObMemBuf &mem_buf, const lib::ObLabel &label = nullptr)
-      : mem_buf_(mem_buf), label_(label) {}
-public:
-  virtual void *alloc(int64_t sz) override
-  {
-    char *ptr = NULL;
-    if (OB_SUCCESS == mem_buf_.ensure_space(sz, label_)) {
-      ptr = mem_buf_.get_buffer();
-    }
-    return ptr;
-  }
-  virtual void *alloc(int64_t sz, const ObMemAttr &attr) override
-  {
-    UNUSEDx(attr);
-    return alloc(sz);
-  }
-  virtual void free(void *ptr) override
-  {
-    UNUSED(ptr);
-  }
-private:
-  ObMemBuf &mem_buf_;
-  lib::ObLabel label_;
-};
-
 
 class ObRawBufAllocatorWrapper : public ObIAllocator
 {

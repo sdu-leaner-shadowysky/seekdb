@@ -15,8 +15,9 @@
  */
 
 #define USING_LOG_PREFIX SQL_JO
-#include "config_bridge.h"
+#include "rust/config.h"
 #include "ob_join_order.h"
+#include "sql/optimizer/graph_feedback_loop_log_op.h"
 #include "sql/optimizer/ob_skyline_prunning.h"
 #include "sql/optimizer/ob_log_table_scan.h"
 #include "sql/rewrite/ob_transform_utils.h"
@@ -27,7 +28,7 @@
 #include "sql/rewrite/ob_query_range_define.h"
 #include "sql/engine/expr/ob_expr_result_type_util.h"
 #include "sql/engine/px/ob_px_util.h"
-#include "sql/das/iter/ob_das_text_retrieval_eval_node.h"
+#include "sql/das/iter/sparse_retrieval/ob_das_fts_query.h"
 using namespace oceanbase;
 using namespace sql;
 using namespace oceanbase::common;
@@ -45,6 +46,31 @@ class QueryRangeInfo;
 #define OPT_CTX (get_plan()->get_optimizer_context())
 
 ERRSIM_POINT_DEF(EN_FORCE_INDEX_MERGE_PLAN, "Force to use index merge if it is possible");
+
+namespace
+{
+
+int get_subquery_cardinality_filters(const ObLogicalOperator &root,
+                                     const ObIArray<ObRawExpr *> &filters,
+                                     ObIArray<ObRawExpr *> &cardinality_filters)
+{
+  int ret = cardinality_filters.assign(filters);
+  if (OB_SUCC(ret) && root.get_type() == log_op_def::LOG_GRAPH_FEEDBACK_LOOP) {
+    const GraphFeedbackLoopLogOp &graph =
+        static_cast<const GraphFeedbackLoopLogOp &>(root);
+    for (int64_t i = cardinality_filters.count() - 1;
+         OB_SUCC(ret) && i >= 0; --i) {
+      if (cardinality_filters.at(i) != nullptr
+          && graph.is_implied_output_filter(*cardinality_filters.at(i))
+          && OB_FAIL(cardinality_filters.remove(i))) {
+        LOG_WARN("failed to remove implied graph output filter", K(ret), K(i));
+      }
+    }
+  }
+  return ret;
+}
+
+} // namespace
 
 ObJoinOrder::~ObJoinOrder()
 {
@@ -786,8 +812,7 @@ int ObJoinOrder::compute_base_table_parallel_info(const OpParallelRule op_parall
 
 int ObJoinOrder::get_valid_index_ids_with_no_index_hint(ObSqlSchemaGuard &schema_guard,
                                                         const uint64_t ref_table_id,
-                                                        uint64_t *tids,
-                                                        const int64_t index_count,
+                                                        const ObIArray<uint64_t> &index_ids,
                                                         const ObIArray<uint64_t> &ignore_index_ids,
                                                         ObIArray<uint64_t> &valid_index_ids)
 {
@@ -797,8 +822,8 @@ int ObJoinOrder::get_valid_index_ids_with_no_index_hint(ObSqlSchemaGuard &schema
   if (!ObOptimizerUtil::find_item(ignore_index_ids, ref_table_id) &&
       OB_FAIL(valid_index_ids.push_back(ref_table_id))) {
   }
-  for (int64_t i = 0; OB_SUCC(ret) && i < index_count; ++i) {
-    uint64_t index_id = tids[i];
+  for (int64_t i = 0; OB_SUCC(ret) && i < index_ids.count(); ++i) {
+    uint64_t index_id = index_ids.at(i);
     if (ObOptimizerUtil::find_item(ignore_index_ids, index_id)) {
       /* do nothing */
     } else if (OB_FAIL(schema_guard.get_table_schema(index_id, index_schema))
@@ -1328,52 +1353,6 @@ int ObJoinOrder::check_can_use_vec_primary_opt(const uint64_t ref_table_id,
   return ret;
 }
 
-int ObJoinOrder::process_basic_vec_info_for_index_merge_node(const ObDMLStmt *stmt,
-                                                            const uint64_t table_id,
-                                                            const uint64_t ref_table_id,
-                                                            IndexMergePath* index_merge_path,
-                                                            ObIndexMergeNode* root_node)
-{
-  int ret = OB_SUCCESS;
-  ObSqlSchemaGuard *schema_guard = nullptr;
-  const ObTableSchema *index_schema = nullptr;
-  const ObTableSchema *vec_index_schema = nullptr;
-  const ObSelectStmt *select_stmt = NULL;
-  uint64_t vec_index_id = OB_INVALID_ID;
-  bool has_aggr = false;
-  bool vector_index_match = false;
-  ObRawExpr *vector_expr = nullptr;
-  ObIndexType index_type = INDEX_TYPE_MAX;
-
-  if (OB_ISNULL(stmt) || OB_ISNULL(index_merge_path) || OB_ISNULL(root_node)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if ((OB_ISNULL(schema_guard = OPT_CTX.get_sql_schema_guard()))) {
-    ret = OB_INVALID_ARGUMENT;
-  } else if (stmt->is_select_stmt() && FALSE_IT(select_stmt = static_cast<const ObSelectStmt*>(stmt))) {
-  } else if (nullptr != select_stmt && FALSE_IT(has_aggr = select_stmt->get_aggr_item_size() > 0)) {
-  } else if (OB_FALSE_IT(vector_expr = stmt->get_first_vector_expr())) {
-  } else if (OB_FAIL(get_vector_index_tid_from_expr(schema_guard, vector_expr, table_id, ref_table_id, has_aggr, vector_index_match, vec_index_id, index_type))) {
-  } else if (vec_index_id == OB_INVALID_ID || !vector_index_match) {
-    // not vec expr column, ignore
-  } else if (OB_FAIL(index_merge_path->vec_idx_info_.vec_index_ids_.push_back(vec_index_id))) {
-  } else if (OB_FAIL(schema_guard->get_table_schema(vec_index_id, vec_index_schema))) {
-  } else if (OB_ISNULL(vec_index_schema)) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (vec_index_schema->is_vec_hnsw_index()) {
-    index_merge_path->vec_idx_info_.inited_ = true;
-    index_merge_path->vec_idx_info_.vec_extra_info_.set_vec_idx_type(ObVecIndexType::VEC_INDEX_ADAPTIVE_SCAN);
-    double selectivity = 0.5;
-    if (FAILEDx(ObVectorIndexUtil::set_vector_index_param(vec_index_schema,
-                                                                index_merge_path->vec_idx_info_.vec_extra_info_,
-                                                                selectivity,
-                                                                vector_expr,
-                                                                stmt))) {
-    } else if (OB_FAIL(ObVectorIndexUtil::set_adaptive_try_path(index_merge_path->vec_idx_info_.vec_extra_info_, false))) {
-    }
-  }
-  return ret;
-}
-
 int ObJoinOrder::process_vec_index_info(const ObDMLStmt *stmt,
                                         const uint64_t table_id,
                                         const uint64_t ref_table_id,
@@ -1423,6 +1402,7 @@ int ObJoinOrder::process_vec_index_info(const ObDMLStmt *stmt,
     }  else if (OB_FAIL(schema_guard->get_table_schema(vec_index_id, vec_index_schema))) {
     } else if (OB_ISNULL(vec_index_schema)) {
       ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("unexpected nullptr to index schema", K(ret));
     } else {
       is_ipivf = ObVectorIndexUtil::is_sindi_index(vec_index_schema);
       ObVecIndexType pre_vec_type = (vec_index_schema->is_vec_hnsw_index() && helper.vec_index_type_ == ObVecIndexType::VEC_INDEX_ADAPTIVE_SCAN) ? 
@@ -1460,6 +1440,7 @@ int ObJoinOrder::process_vec_index_info(const ObDMLStmt *stmt,
   if (OB_FAIL(ret) || !vector_index_match) {
   } else if (OB_ISNULL(vec_index_schema)) {
     ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("vec_table_schema unexpected null", K(ret));
   } else {
     double selectivity = 0.0;
     if (OB_FAIL(ObOptSelectivity::calculate_selectivity(get_plan()->get_basic_table_metas(),
@@ -3547,8 +3528,7 @@ int ObJoinOrder::get_valid_index_ids(const uint64_t table_id,
   const TableItem *table_item = NULL;
   ObSqlSchemaGuard *schema_guard = NULL;
   ObSQLSessionInfo *session_info = NULL;
-  uint64_t tids[OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1];
-  int64_t index_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1;
+  ObSEArray<uint64_t, 16> index_ids;
   const LogTableHint *log_table_hint = NULL;
   const ObSelectStmt *select_stmt = NULL;
   bool has_aggr = false; // defend aggr for ann search
@@ -3611,25 +3591,22 @@ int ObJoinOrder::get_valid_index_ids(const uint64_t table_id,
 
   if (OB_FAIL(ret) || valid_index_ids.count() > 0) {
   } else if (OB_FAIL(schema_guard->get_can_read_index_array(ref_table_id,
-                                                            tids,
-                                                            index_count,
+                                                            index_ids,
                                                             can_use_global_index,
                                                             false /*domain index*/,
                                                             false /*spatial index*/,
                                                             false /*vector index*/))) {
-  } else if (OB_FAIL(add_valid_fts_index_ids(helper, tids, index_count))) {
-  } else if (OB_FAIL(add_valid_vec_index_ids(*stmt, schema_guard, table_id, ref_table_id, has_aggr, tids, index_count, helper))) {
-  } else if (index_count > OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1) {
-    ret = OB_ERR_UNEXPECTED;
+  } else if (OB_FAIL(add_valid_fts_index_ids(helper, index_ids))) {
+  } else if (OB_FAIL(add_valid_vec_index_ids(*stmt, schema_guard, table_id, ref_table_id, has_aggr, index_ids, helper))) {
   } else if (NULL != log_table_hint &&
              OB_FAIL(get_valid_index_ids_with_no_index_hint(*schema_guard, ref_table_id,
-                                                            tids, index_count,
+                                                            index_ids,
                                                             log_table_hint->index_list_,
                                                             valid_index_ids))) {
   } else {
     if (0 == valid_index_ids.count()) {
-      for (int64_t i = -1; OB_SUCC(ret) && i < index_count; ++i) {
-        const uint64_t tid = (i == -1) ? ref_table_id : tids[i]; //with base table
+      for (int64_t i = -1; OB_SUCC(ret) && i < index_ids.count(); ++i) {
+        const uint64_t tid = (i == -1) ? ref_table_id : index_ids.at(i); //with base table
         if (OB_FAIL(valid_index_ids.push_back(tid))) {
         } else { /*do nothing*/ }
       }
@@ -3825,8 +3802,7 @@ int ObJoinOrder::fill_opt_info_index_name(const uint64_t table_id,
 {
   int ret = OB_SUCCESS;
   const ObTableSchema *table_schema = NULL;
-  uint64_t index_ids[OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 3];
-  int64_t index_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 3;
+  ObSEArray<uint64_t, 16> index_ids;
   ObSqlSchemaGuard *schema_guard = NULL;
   const ObDMLStmt *stmt = NULL;
   if (OB_ISNULL(table_opt_info) || OB_ISNULL(get_plan())
@@ -3840,18 +3816,13 @@ int ObJoinOrder::fill_opt_info_index_name(const uint64_t table_id,
     // do nothing
   } else if (OB_FAIL(schema_guard->get_can_read_index_array(base_table_id,
                                                             index_ids,
-                                                            index_count,
                                                             true /*global index*/,
                                                             true /*domain index*/))) {
-  } else if (index_count > OB_MAX_AUX_TABLE_PER_MAIN_TABLE + 1) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(table_opt_info->available_index_id_.assign(available_index_id))) {
+  } else if (OB_FAIL(index_ids.push_back(base_table_id))) {
   } else {
-    index_ids[index_count++] = base_table_id;
-    // i == -1 represents primary key, other value of i represent index
-    for (int64_t i = 0; OB_SUCC(ret) && i < index_count; ++i) {
+    for (int64_t i = 0; OB_SUCC(ret) && i < index_ids.count(); ++i) {
       ObString name;
-      uint64_t index_id = index_ids[i];
+      uint64_t index_id = index_ids.at(i);
       if (OB_FAIL(schema_guard->get_table_schema(index_id, table_schema))) {
       } else if (OB_ISNULL(table_schema)) {
         ret = OB_ERR_UNEXPECTED;
@@ -4876,9 +4847,12 @@ int ObJoinOrder::estimate_size_and_width_for_subquery(uint64_t table_id,
   int ret = OB_SUCCESS;
   const ObDMLStmt *stmt = NULL;
   double selectivity = 0;
+  ObSEArray<ObRawExpr *, 4> cardinality_filters;
   if (OB_ISNULL(get_plan()) || OB_ISNULL(stmt = get_plan()->get_stmt())) {
     ret = OB_ERR_UNEXPECTED;
   } else if (OB_FAIL(init_est_sel_info_for_subquery(table_id, root))) {
+  } else if (OB_FAIL(get_subquery_cardinality_filters(
+                 *root, get_restrict_infos(), cardinality_filters))) {
   } else if (OB_FAIL(ObOptEstCost::estimate_width_for_table(get_plan()->get_basic_table_metas(),
                                                             get_plan()->get_selectivity_ctx(),
                                                             stmt->get_column_items(),
@@ -4887,7 +4861,7 @@ int ObJoinOrder::estimate_size_and_width_for_subquery(uint64_t table_id,
   } else if (FALSE_IT(get_plan()->get_selectivity_ctx().init_op_ctx(NULL, root->get_card()))) {
   } else if (OB_FAIL(ObOptSelectivity::calculate_selectivity(get_plan()->get_basic_table_metas(),
                                                              get_plan()->get_selectivity_ctx(),
-                                                             get_restrict_infos(),
+                                                             cardinality_filters,
                                                              selectivity,
                                                              get_plan()->get_predicate_selectivities()))) {
   } else {
@@ -4897,7 +4871,7 @@ int ObJoinOrder::estimate_size_and_width_for_subquery(uint64_t table_id,
                                                          get_plan()->get_selectivity_ctx(),
                                                          table_id,
                                                          output_rows_,
-                                                         get_restrict_infos(),
+                                                         cardinality_filters,
                                                          get_plan()->get_predicate_selectivities()))) {
     }
     LOG_TRACE("estimate rows for subquery", K(output_rows_), K(get_plan()->get_basic_table_metas()));
@@ -6745,12 +6719,16 @@ int FunctionTablePath::assign(const FunctionTablePath &other, common::ObIAllocat
   return ret;
 }
 
-int FunctionTablePath::estimate_cost()
+int Path::set_unit_cost()
 {
-  int ret = OB_SUCCESS;
   op_cost_ = 1.0;
   cost_ = 1.0;
-  return  ret;
+  return OB_SUCCESS;
+}
+
+int FunctionTablePath::estimate_cost()
+{
+  return set_unit_cost();
 }
 
 int JsonTablePath::assign(const JsonTablePath &other, common::ObIAllocator *allocator)
@@ -6767,10 +6745,7 @@ int JsonTablePath::assign(const JsonTablePath &other, common::ObIAllocator *allo
 
 int JsonTablePath::estimate_cost()
 {
-  int ret = OB_SUCCESS;
-  op_cost_ = 1.0;
-  cost_ = 1.0;
-  return  ret;
+  return set_unit_cost();
 }
 
 int TempTablePath::assign(const TempTablePath &other, common::ObIAllocator *allocator)
@@ -6880,10 +6855,7 @@ int CteTablePath::assign(const CteTablePath &other, common::ObIAllocator *alloca
 
 int CteTablePath::estimate_cost()
 {
-  int ret = OB_SUCCESS;
-  op_cost_ = 1.0;
-  cost_ = 1.0;
-  return ret;
+  return set_unit_cost();
 }
 
 int JoinPath::assign(const JoinPath &other, common::ObIAllocator *allocator)
@@ -14506,8 +14478,7 @@ int ObJoinOrder::compute_fd_item_set_for_table_scan(const uint64_t table_id,
   int ret = OB_SUCCESS;
   ObSqlSchemaGuard *schema_guard = NULL;
   const ObDMLStmt *stmt = NULL;
-  uint64_t index_tids[OB_MAX_AUX_TABLE_PER_MAIN_TABLE];
-  int64_t index_count = OB_MAX_AUX_TABLE_PER_MAIN_TABLE;
+  ObSEArray<uint64_t, 16> index_ids;
   if (OB_ISNULL(get_plan()) || OB_ISNULL(stmt = get_plan()->get_stmt()) ||
       OB_ISNULL(schema_guard = get_plan()->get_optimizer_context().get_sql_schema_guard())) {
     ret = OB_ERR_UNEXPECTED;
@@ -14515,14 +14486,13 @@ int ObJoinOrder::compute_fd_item_set_for_table_scan(const uint64_t table_id,
   if (OB_FAIL(ret)) {
     // do nothing
   } else if (OB_FAIL(schema_guard->get_can_read_index_array(table_ref_id,
-                                                            index_tids,
-                                                            index_count,
+                                                            index_ids,
                                                             true  /*global index*/,
                                                             false /*domain index*/))) {
   }
-  for (int64_t i = -1; OB_SUCC(ret) && i < index_count; ++i) {
+  for (int64_t i = -1; OB_SUCC(ret) && i < index_ids.count(); ++i) {
     const ObTableSchema *index_schema = NULL;
-    uint64_t index_id = (i == -1 ? table_ref_id : index_tids[i]);
+    uint64_t index_id = (i == -1 ? table_ref_id : index_ids.at(i));
     if (OB_FAIL(schema_guard->get_table_schema(index_id, index_schema))) {
     } else if (OB_ISNULL(index_schema)) {
       ret = OB_ERR_UNEXPECTED;
@@ -16091,8 +16061,7 @@ int ObJoinOrder::add_valid_vec_index_ids(const ObDMLStmt &stmt,
                                         const uint64_t table_id,
                                         const uint64_t ref_table_id,
                                         const bool has_aggr,
-                                        uint64_t *index_tid_array,
-                                        int64_t &size,
+                                        ObIArray<uint64_t> &index_ids,
                                         PathHelper &helper)
 {
   int ret = OB_SUCCESS;
@@ -16117,7 +16086,7 @@ int ObJoinOrder::add_valid_vec_index_ids(const ObDMLStmt &stmt,
       // if hnsw, do not add vec_index_tid, mark adaptive_scan
       helper.vec_index_type_ = ObVecIndexType::VEC_INDEX_ADAPTIVE_SCAN;
     } else {
-      index_tid_array[size++] = vec_index_tid;
+      ret = index_ids.push_back(vec_index_tid);
     }
   }
   return ret;
@@ -16208,6 +16177,30 @@ int ObJoinOrder::get_vector_index_tid_from_expr(ObSqlSchemaGuard *schema_guard,
     } else if (vector_index_match && has_aggr) {
       vector_index_match = false;
     } else if (!vector_index_match) {
+      // this table does not own the vector column; nothing to match here
+    } else if (is_local_vec_ivf_index(index_type)) {
+      // An ivf rebuild exposes both the old and the new domain index. Resolve
+      // the newest complete generation here so an index that is still being
+      // built does not hide the readable generation it is replacing.
+      ObVectorIndexAlgorithmType algorithm = ObVectorIndexAlgorithmType::VIAT_IVF_FLAT;
+      uint64_t centroid_tid = OB_INVALID_ID;
+      uint64_t cid_vector_tid = OB_INVALID_ID;
+      uint64_t rowkey_cid_tid = OB_INVALID_ID;
+      uint64_t extra_tid = OB_INVALID_ID;
+      if (is_vec_ivfsq8_index(index_type)) {
+        algorithm = ObVectorIndexAlgorithmType::VIAT_IVF_SQ8;
+      } else if (is_vec_ivfpq_index(index_type)) {
+        algorithm = ObVectorIndexAlgorithmType::VIAT_IVF_PQ;
+      }
+      if (OB_FAIL(ObVectorIndexUtil::get_latest_avaliable_index_tids_for_ivf(
+              schema_guard->get_schema_guard(), *table_schema, vec_col_id, algorithm,
+              centroid_tid, cid_vector_tid, rowkey_cid_tid, extra_tid))) {
+      } else if (OB_INVALID_ID == centroid_tid) {
+        LOG_INFO("no readable ivf index generation", K(ref_table_id), K(vec_col_id));
+        vector_index_match = false;
+      } else {
+        vec_index_tid = centroid_tid;
+      }
     } else if (OB_FAIL(ObVectorIndexUtil::get_vector_index_tid(schema_guard->get_schema_guard(),
                                                                *table_schema,
                                                                index_type,
@@ -16609,74 +16602,17 @@ int ObJoinOrder::get_query_tokens_by_boolean_mode(ObMatchFunRawExpr *match_expr,
                                                   ObIArray<ObConstRawExpr*> &query_tokens)
 {
   int ret = OB_SUCCESS;
-  const ObString &search_text_string = result.get_string();
-  const ObCollationType &cs_type = match_expr->get_search_key()->get_collation_type();
-  const ObCollationType dst_type = ObCollationType::CS_TYPE_UTF8MB4_GENERAL_CI;
-
-  if (search_text_string.length() != 0) {
-    ObString str_dest;
-    if (cs_type != dst_type) {
-      ObString tmp_out;
-      if (OB_FAIL(ObCharset::tolower(cs_type, search_text_string, tmp_out, *allocator_))) {
-      } else if (OB_FAIL(common::ObCharset::charset_convert(*allocator_, tmp_out, cs_type, dst_type, str_dest))) {
-      }
-    } else if (OB_FAIL(ObCharset::tolower(cs_type, search_text_string, str_dest, *allocator_))){
-    }
-
-    void *buf = nullptr;
-    FtsParserResult *fts_parser;
-    if (OB_FAIL(ret)) {
-    } else if (OB_ISNULL(buf = allocator_->alloc(sizeof(FtsParserResult)))) {
-      ret = OB_ALLOCATE_MEMORY_FAILED;
-    } else {
-      fts_parser = static_cast<FtsParserResult *>(buf);
-    }
-    if (OB_FAIL(ret)) {
-    } else if (OB_ISNULL(buf = allocator_->alloc(str_dest.length() + 1))) {
-      ret = OB_ALLOCATE_MEMORY_FAILED;
-    } else {
-      MEMSET(buf, 0, str_dest.length() + 1);
-      MEMCPY(buf, str_dest.ptr(), str_dest.length());
-    }
-    if (OB_FAIL(ret)) {
-    } else if (FALSE_IT(fts_parse_docment(static_cast<char *>(buf), str_dest.length(), allocator_, fts_parser))) {
-    } else if (FTS_OK != fts_parser->ret_) {
-      if (FTS_ERROR_MEMORY == fts_parser->ret_) {
-        ret = OB_ALLOCATE_MEMORY_FAILED;
-      } else if (FTS_ERROR_SYNTAX == fts_parser->ret_) {
-        ret = OB_ERR_PARSER_SYNTAX;
-      } else if (FTS_ERROR_OTHER == fts_parser->ret_) {
-        ret = OB_ERR_UNEXPECTED;
-      }
-    } else if (OB_ISNULL(fts_parser->root_)) {
-      // do nothing
-    } else {
-      FtsNode *node = fts_parser->root_;
-      ObFtsEvalNode *parant_node =nullptr;
-      hash::ObHashMap<ObString, int32_t> tokens_map;
-      const int64_t ft_word_bkt_cnt = MAX(search_text_string.length() / 10, 2);
-      ObArray<ObString> query_token;
-      bool dummy_has_duplicate_boolean_tokens = false;
-      if (OB_FAIL(tokens_map.create(ft_word_bkt_cnt, common::ObMemAttr("FTWordMap")))) {
-      } else if (OB_FAIL(ObFtsEvalNode::fts_boolean_node_create(parant_node, node, cs_type, *allocator_, query_token, tokens_map, dummy_has_duplicate_boolean_tokens))) {
-      } else {
-        for (hash::ObHashMap<ObString, int32_t>::const_iterator iter = tokens_map.begin();
-            OB_SUCC(ret) && iter != tokens_map.end();
-            ++iter) {
-          const ObString &token = iter->first;
-          ObString token_string;
-          ObConstRawExpr *token_expr = NULL;
-          if (OB_FAIL(ob_write_string(*allocator_, token, token_string))) {
-          } else if (OB_FAIL(ObRawExprUtils::build_const_string_expr(*OPT_CTX.get_exec_ctx()->get_expr_factory(),
-                                                                    ObVarcharType, 
-                                                                    token_string, 
-                                                                    cs_type, 
-                                                                    token_expr))) {
-          } else if (OB_FAIL(query_tokens.push_back(token_expr))) {
-          }
-        }
-        allocator_->free(buf);
-        parant_node->release();
+  const auto collation = match_expr->get_search_key()->get_collation_type();
+  ObSEArray<ObString, 16> tokens;
+  if (OB_FAIL(prepare_special_fts_query(result.get_string(), collation,
+                                       fulltext::QuerySyntax::Boolean, false,
+                                       *allocator_, tokens, nullptr, nullptr, nullptr))) {
+  } else {
+    for (int64_t i = 0; OB_SUCC(ret) && i < tokens.count(); ++i) {
+      ObConstRawExpr *token_expr = nullptr;
+      if (OB_FAIL(ObRawExprUtils::build_const_string_expr(*OPT_CTX.get_exec_ctx()->get_expr_factory(),
+                                                        ObVarcharType, tokens.at(i), collation, token_expr))) {
+      } else if (OB_FAIL(query_tokens.push_back(token_expr))) {
       }
     }
   }
@@ -16911,7 +16847,7 @@ int ObJoinOrder::estimate_fts_index_scan(uint64_t table_id,
   return ret;
 }
 
-int ObJoinOrder::add_valid_fts_index_ids(PathHelper &helper, uint64_t *index_tid_array, int64_t &size)
+int ObJoinOrder::add_valid_fts_index_ids(PathHelper &helper, ObIArray<uint64_t> &index_ids)
 {
   int ret = OB_SUCCESS;
   ObSEArray<ObMatchFunRawExpr *, 4> scan_match_exprs;
@@ -16930,9 +16866,7 @@ int ObJoinOrder::add_valid_fts_index_ids(PathHelper &helper, uint64_t *index_tid
       }
     }
     if (OB_SUCC(ret)) {
-      for (int64_t i = 0; i < fts_index_ids.count() && size < OB_MAX_INDEX_PER_TABLE + 1; ++i) {
-        index_tid_array[size++] = fts_index_ids.at(i);
-      }
+      ret = append(index_ids, fts_index_ids);
     }
   }
   return ret;

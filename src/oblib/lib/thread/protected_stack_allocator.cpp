@@ -23,6 +23,8 @@
 #ifdef ERROR
 #undef ERROR
 #endif
+#else
+#include <sys/mman.h>
 #endif
 
 namespace oceanbase
@@ -32,7 +34,6 @@ using namespace common;
 namespace lib
 {
 ProtectedStackAllocator g_stack_allocer;
-StackMgr g_stack_mgr;
 
 ssize_t ProtectedStackAllocator::page_size()
 {
@@ -80,7 +81,7 @@ void *ProtectedStackAllocator::_alloc(const uint64_t ctx_id,
   int ret = OB_SUCCESS;
   const ssize_t ps = page_size();
   const ssize_t alloc_size = stack_size + ps * 2 + sizeof(ObStackHeader);
-  if (stack_size < ps || ACHUNK_PURE_HEADER_SIZE + sizeof(ObStackHeader) > ps) {
+  if (stack_size < ps || static_cast<ssize_t>(sizeof(ObStackHeader)) > ps) {
     LOG_ERROR("invalid arg", K(stack_size), K(alloc_size));
   } else if (OB_ISNULL(ptr = __alloc(ctx_id, alloc_size, guard_page))) {
     ret = OB_ALLOCATE_MEMORY_FAILED;
@@ -117,7 +118,6 @@ void *ProtectedStackAllocator::__alloc(const uint64_t ctx_id,
     header->pth_ = 0;
     header->base_ = buffer;
     header->has_guarded_page_ = guard_page;
-    g_stack_mgr.insert(header);
 
 #ifdef _WIN32
     DWORD old_prot;
@@ -157,7 +157,6 @@ void ProtectedStackAllocator::dealloc(void *ptr)
 #endif
       
       const ssize_t size = header->size_;
-      g_stack_mgr.erase(header);
       ob_free(base);
     }
   }
@@ -166,46 +165,6 @@ void ProtectedStackAllocator::dealloc(void *ptr)
 ObStackHeader *ProtectedStackAllocator::stack_header(void *ptr)
 {
   return (ObStackHeader *)((char *)ptr - page_size() - sizeof(ObStackHeader));
-}
-
-void StackMgr::insert(ObStackHeader *header)
-{
-  if (header != nullptr) {
-    abort_unless(header->check_magic());
-    rwlock_.wrlock(common::ObLatchIds::DEFAULT_SPIN_RWLOCK);
-    header->prev_ = &dummy_;
-    header->next_ = dummy_.next_;
-    dummy_.next_->prev_ = header;
-    dummy_.next_ = header;
-    rwlock_.unlock();
-  }
-}
-
-void StackMgr::erase(ObStackHeader *header)
-{
-  if (header != nullptr) {
-    abort_unless(header->check_magic());
-    rwlock_.wrlock(common::ObLatchIds::DEFAULT_SPIN_RWLOCK);
-    header->prev_->next_ = header->next_;
-    header->next_->prev_ = header->prev_;
-    header->prev_ = header->next_ = header;
-    rwlock_.unlock();
-  }
-}
-
-ObStackHeaderGuard::ObStackHeaderGuard()
-{
-#ifdef _WIN32
-  header_.pth_ = (uint64_t)GetCurrentThreadId();
-#else
-  header_.pth_ = (uint64_t)pthread_self();
-#endif
-  g_stack_mgr.insert(&header_);
-}
-
-ObStackHeaderGuard::~ObStackHeaderGuard()
-{
-  g_stack_mgr.erase(&header_);
 }
 
 }  // lib

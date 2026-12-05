@@ -16,7 +16,7 @@
 
 #ifndef OCEANBASE_STORAGE_BLOCKSSTABLE_MICRO_BLOCK_CACHE_H_
 #define OCEANBASE_STORAGE_BLOCKSSTABLE_MICRO_BLOCK_CACHE_H_
-#include "share/io/ob_io_manager.h"
+#include "share/io_request.h"
 #include "share/cache/ob_kv_storecache.h"
 #include "ob_block_sstable_struct.h"
 #include "ob_macro_block_reader.h"
@@ -24,7 +24,8 @@
 #include "storage/ob_i_table.h"
 #include "storage/blocksstable/ob_micro_block_info.h"
 #include "storage/meta_mem/ob_tablet_handle.h"
-#include "storage/blocksstable/ob_block_manager.h"
+#include "storage/blocksstable/ob_storage_object_handle.h"
+#include "storage/blocksstable/ob_storage_object_rw_info.h"
 
 
 namespace oceanbase
@@ -241,21 +242,12 @@ struct ObMultiBlockIOCtx
   TO_STRING_KV(K_(micro_block_count), KP_(micro_infos));
 };
 
-class ObIPutSizeStat
-{
-public:
-  ObIPutSizeStat() {}
-  virtual ~ObIPutSizeStat() {}
-  virtual int add_put_size(const int64_t put_size) = 0;
-};
-
 // New Block IO Callbacks for version 4.0
 class ObIMicroBlockIOCallback : public common::ObIOCallback
 {
 public:
   ObIMicroBlockIOCallback(const common::ObIOCallbackType type);
   virtual ~ObIMicroBlockIOCallback();
-  virtual int alloc_data_buf(const char *io_data_buffer, const int64_t data_size);
   virtual ObIAllocator *get_allocator() { return allocator_; }
   void set_micro_des_meta(const ObIndexBlockRowHeader *idx_row_header);
   OB_INLINE void set_logic_micro_id_and_checksum(const ObLogicMicroBlockId &logic_micro_id, const int64_t data_checksum)
@@ -284,18 +276,12 @@ private:
   int read_block_and_copy(
       const ObMicroBlockHeader &header,
       ObMacroBlockReader &reader,
-      const char *buffer,
-      const int64_t size,
       ObMicroBlockData &block_data,
       const ObMicroBlockCacheValue *&micro_block,
       common::ObKVCacheHandle &handle);
-  static const int64_t ALLOC_BUF_RETRY_INTERVAL = 100 * 1000;
-  static const int64_t ALLOC_BUF_RETRY_TIMES = 3;
 protected:
   ObIMicroBlockCache *cache_;
-  ObIPutSizeStat *put_size_stat_;
   common::ObIAllocator *allocator_;
-  char *data_buffer_;
   MacroBlockId block_id_;
   int64_t offset_;
   ObLogicMicroBlockId logic_micro_id_;
@@ -311,10 +297,8 @@ class ObAsyncSingleMicroBlockIOCallback : public ObIMicroBlockIOCallback
 public:
   ObAsyncSingleMicroBlockIOCallback();
   virtual ~ObAsyncSingleMicroBlockIOCallback();
-  virtual int64_t size() const;
-  virtual int inner_process(const char *data_buffer, const int64_t size) override;
-  virtual const char *get_data() override;
-  virtual const char *get_cb_name() const override { return "SingleMicroBlockIOCB"; }
+  virtual int process(const char *data_buffer, const int64_t size) override;
+  virtual const char *get_data() const override;
   int process_without_tl_reader(const char *data_buffer, const int64_t size);
   TO_STRING_KV("callback_type:", "ObAsyncSingleMicroBlockIOCallback", KP_(micro_block), K_(cache_handle), K_(offset), K_(block_des_meta));
 private:
@@ -332,10 +316,8 @@ class ObMultiDataBlockIOCallback : public ObIMicroBlockIOCallback
 public:
   ObMultiDataBlockIOCallback();
   virtual ~ObMultiDataBlockIOCallback();
-  virtual int64_t size() const;
-  virtual int inner_process(const char *data_buffer, const int64_t size) override;
-  virtual const char *get_data() override;
-  virtual const char *get_cb_name() const override { return "MultiDataBlockIOCB"; }
+  virtual int process(const char *data_buffer, const int64_t size) override;
+  virtual const char *get_data() const override;
   int process_without_tl_reader(const char *data_buffer, const int64_t size);
   TO_STRING_KV("callback_type:", "ObMultiDataBlockIOCallback", K_(io_ctx), K_(offset));
 private:
@@ -355,10 +337,8 @@ class ObSyncSingleMicroBLockIOCallback : public ObIMicroBlockIOCallback
 public:
   ObSyncSingleMicroBLockIOCallback();
   virtual ~ObSyncSingleMicroBLockIOCallback();
-  virtual int64_t size() const;
-  virtual int inner_process(const char *data_buffer, const int64_t size) override;
-  virtual const char *get_data() override;
-  const char *get_cb_name() const override { return "SyncSingleMicroBLockIOCallback"; }
+  virtual int process(const char *data_buffer, const int64_t size) override;
+  virtual const char *get_data() const override;
   TO_STRING_KV("callback_type:", "ObSyncSingleMicroBLockIOCallback", KP_(macro_reader), KP_(block_data), K_(is_data_block));
   DISALLOW_COPY_AND_ASSIGN(ObSyncSingleMicroBLockIOCallback);
 protected:
@@ -369,29 +349,7 @@ protected:
   bool is_data_block_;
 };
 
-class ObMicroBlockBufTransformer final
-{
- public:
-   ObMicroBlockBufTransformer(const ObMicroBlockDesMeta &block_des_meta,
-                              ObMacroBlockReader *reader,
-                              ObMicroBlockHeader &header,
-                              const char *buf,
-                              const int64_t buf_size);
-   int init();
-   int get_buf_size(int64_t &buf_size) const;
-   int transfrom(char *block_buf, const int64_t buf_size);
-
- private:
-   bool is_inited_;
-   const ObMicroBlockDesMeta &block_des_meta_;
-   ObMacroBlockReader *reader_;
-   ObMicroBlockHeader &header_;
-   const char *payload_buf_;
-   int64_t payload_size_;
-};
-
-
-class ObIMicroBlockCache : public ObIPutSizeStat
+class ObIMicroBlockCache
 {
 public:
   typedef common::ObIKVCache<ObMicroBlockCacheKey, ObMicroBlockCacheValue> BaseBlockCache;
@@ -401,12 +359,14 @@ public:
       const ObMicroBlockCacheKey &key,
       ObMicroBlockBufferHandle &handle);
   int prefetch(
+      storage_io::BlockOwner &block_file,
       const MacroBlockId &macro_id,
       const ObMicroIndexInfo& idx_row,
       const bool use_cache,
       ObStorageObjectHandle &macro_handle,
       ObIAllocator *allocator);
   virtual int load_block(
+      storage_io::BlockOwner &block_file,
       const ObMicroBlockId &micro_block_id,
       const ObMicroBlockDesMeta &des_meta,
       const ObLogicMicroBlockId &logic_micro_id,
@@ -419,8 +379,7 @@ public:
   virtual int get_allocator(common::ObIAllocator *&allocator) = 0;
   virtual int put_cache_block(
       const ObMicroBlockDesMeta &des_meta,
-      const char *raw_block_buf,
-      const int64_t buf_size,
+      const ObMicroBlockHeader &record,
       const ObMicroBlockCacheKey &key,
       ObMacroBlockReader &reader,
       ObIAllocator &allocator,
@@ -428,24 +387,26 @@ public:
       common::ObKVCacheHandle &cache_handle,
       const ObITableReadInfo *table_read_info = nullptr) = 0;
   virtual int reserve_kvpair(
-      const ObMicroBlockDesc &micro_block_desc,
+      const ObMicroBlockData &expanded_block,
       ObKVCacheInstHandle &inst_handle,
       ObKVCacheHandle &cache_handle,
       ObKVCachePair *&kvpair,
       int64_t &kvpair_size) = 0;
   virtual ObMicroBlockData::Type get_type() = 0;
-  virtual int add_put_size(const int64_t put_size) override;
   virtual void cache_bypass() = 0;
   virtual void cache_hit(int64_t &hit_cnt) = 0;
   virtual void cache_miss(int64_t &miss_cnt) = 0;
 
 protected:
+  int add_put_size(const int64_t put_size);
   int prefetch(
+      storage_io::BlockOwner &block_file,
       const MacroBlockId &macro_id,
       const ObMicroIndexInfo& idx_row,
       ObStorageObjectHandle &macro_handle,
       ObIMicroBlockIOCallback &callback);
   int prefetch(
+      storage_io::BlockOwner &block_file,
       const MacroBlockId &macro_id,
       const ObMultiBlockIOParam &io_param,
       const bool use_cache,
@@ -463,11 +424,12 @@ public:
   int init(const char *cache_name);
   virtual void destroy() override;
   using ObIMicroBlockCache::prefetch;
-  int prefetch_multi_block(const MacroBlockId &macro_id,
+  int prefetch_multi_block(storage_io::BlockOwner &block_file, const MacroBlockId &macro_id,
       const ObMultiBlockIOParam &io_param,
       const bool use_cache,
       ObStorageObjectHandle &macro_handle);
   int load_block(
+      storage_io::BlockOwner &block_file,
       const ObMicroBlockId &micro_block_id,
       const ObMicroBlockDesMeta &des_meta,
       const ObLogicMicroBlockId &logic_micro_id,
@@ -479,8 +441,7 @@ public:
   virtual int get_allocator(common::ObIAllocator *&allocator) override;
   virtual int put_cache_block(
       const ObMicroBlockDesMeta &des_meta,
-      const char *raw_block_buf,
-      const int64_t buf_size,
+      const ObMicroBlockHeader &record,
       const ObMicroBlockCacheKey &key,
       ObMacroBlockReader &reader,
       ObIAllocator &allocator,
@@ -488,7 +449,7 @@ public:
       common::ObKVCacheHandle &cache_handle,
       const ObITableReadInfo *table_read_info = nullptr) override;
   virtual int reserve_kvpair(
-      const ObMicroBlockDesc &micro_block_desc,
+      const ObMicroBlockData &expanded_block,
       ObKVCacheInstHandle &inst_handle,
       ObKVCacheHandle &cache_handle,
       ObKVCachePair *&kvpair,
@@ -498,13 +459,7 @@ public:
   virtual void cache_hit(int64_t &hit_cnt);
   virtual void cache_miss(int64_t &miss_cnt);
 private:
-  int64_t calc_value_size(const int64_t data_length, const ObRowStoreType &type, bool &need_decoder);
-  int write_extra_buf(
-      const ObRowStoreType row_store_type,
-      const char *block_buf,
-      const int64_t block_size,
-      char *extra_buf,
-      ObMicroBlockData &micro_data);
+  int64_t calc_value_size(const int64_t data_length);
 private:
   common::ObConcurrentFIFOAllocator allocator_;
   DISALLOW_COPY_AND_ASSIGN(ObDataMicroBlockCache);
@@ -517,6 +472,7 @@ public:
   virtual ~ObIndexMicroBlockCache();
   int init(const char *cache_name);
   int load_block(
+      storage_io::BlockOwner &block_file,
       const ObMicroBlockId &micro_block_id,
       const ObMicroBlockDesMeta &des_meta,
       const ObLogicMicroBlockId &logic_micro_id,
@@ -526,8 +482,7 @@ public:
       ObIAllocator *allocator) override;
   virtual int put_cache_block(
       const ObMicroBlockDesMeta &des_meta,
-      const char *raw_block_buf,
-      const int64_t buf_size,
+      const ObMicroBlockHeader &record,
       const ObMicroBlockCacheKey &key,
       ObMacroBlockReader &reader,
       ObIAllocator &allocator,
@@ -535,7 +490,7 @@ public:
       common::ObKVCacheHandle &cache_handle,
       const ObITableReadInfo *table_read_info = nullptr) override;
   virtual int reserve_kvpair(
-      const ObMicroBlockDesc &micro_block_desc,
+      const ObMicroBlockData &expanded_block,
       ObKVCacheInstHandle &inst_handle,
       ObKVCacheHandle &cache_handle,
       ObKVCachePair *&kvpair,
