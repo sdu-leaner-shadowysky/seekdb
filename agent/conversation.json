@@ -2,8 +2,8 @@
   "project": "2026 OceanBase seekdb Final — 基于 seekdb 的图文混合检索与性能优化",
   "branch": "2026competition_round_final_ch",
   "base_commit": "c41d1c500",
-  "head_commit": "bf844c9955484f7d8e7434457f43dc56e4166400",
-  "generated_at": "2026-12-06T00:30:00+08:00",
+  "head_commit": "23e9619c412baef6d316b728b031cbe1a19105af",
+  "generated_at": "2026-12-06T00:48:00+08:00",
   "scope_and_sanitization": {
     "scope": "覆盖 2026-12-05 全天四轮研发（功能门禁 -> 12 核基线与核心引擎优化 -> 96 核云机 harness 排障与证伪 -> 第三轮协议/优化器/AI 回写改造 -> 第四轮交付前稳定性复验与静态审计），共 19 条独立证据链（C01-C19），每条链严格绑定 1 个独立实验（EXP-01..EXP-19），未复用实验支撑多条链；C19 为 2026-12-06 的赛后（post-deadline execution）docs-only FINAL 装配链。",
     "sanitization": "已移除所有远程主机登录凭证、SSH 私钥路径与 PAT 令牌；所有命令输出、EXPLAIN 计划与基准数据均直接内联在 JSON 字符串字段中，不依赖外部文件。",
@@ -540,6 +540,23 @@
       "role": "assistant",
       "source": "agent",
       "content": "赛后执行结论：FINAL 只改文档（agent/ + learning-report/），源码/官方测试/数据与 bf844c995 完全一致。LIVE 的 3 轮同二进制结果（中位 582.75、极差 40.20、门禁全过）说明单次 575.70 属噪声，保留完整 M3 而不回退。远程重建、FINAL 绑定的 8/8/harness、push 与 DELIVERED 尚未在本链执行（not_run），submission_state 已如实置 null/false；P2 A/B 未执行。以上均为 24:00 截止后的 post-deadline execution，不是截止前提交。"
+    },
+    {
+      "turn": 65,
+      "chain_id": "C19",
+      "timestamp": "2026-12-06T00:46:00+08:00",
+      "role": "tool",
+      "source": "tool_output",
+      "experiment_id": "EXP-19",
+      "content": "远程内容级复验（旧树 up-to-date，非 FINAL 全新 worktree）：build exit=0, rebuild_performed=false, binary sha256=79dd2fffe1f8f17b4ab1f73650a455e452be1f75012bc3eef3b04067055ef58d；gate 8/8 cases=8 failed=0 success=True；harness score=605.7（static 310.85 QPS/P99 126.26ms；update 294.85/P99 132.62ms/ready_p99 180.26ms；error=0）；quality 32/32 桶 Recall/NDCG min=1.00。FINAL 已 fast-forward 到 origin/2026-competition-final（db9231cfe..23e9619c4）。"
+    },
+    {
+      "turn": 66,
+      "chain_id": "C19",
+      "timestamp": "2026-12-06T00:47:00+08:00",
+      "role": "assistant",
+      "source": "agent",
+      "content": "交付链补齐：origin 官方分支已到 FINAL；测试层全绿、score 605.7 落在 LIVE 区间内。但远程无 git remote、构建 up-to-date，只能做 17/17 源文件的内容级归因，提交级 FINAL 绑定仍未成立；P2/P1 新探针未做。DELIVERED 仅记录文档与结果，不改变源码。"
     }
   ],
   "experiments": [
@@ -711,8 +728,8 @@
       "timestamp": "2026-12-06T00:21:30+08:00",
       "status": "executed",
       "command": "docs-only FINAL assembly + LIVE 8/8 + 3x harness + 32-conn leak probe",
-      "output": "docs-only FINAL assembly（本链实际执行）：round4-final from d5a98f648，merge db9231cfe（5 个 learning-report 文件，blob 全 MATCH），plan 断言/§6.9 修订，C19 追加，turn 60 订正，脱敏 0 真实凭证。LIVE 记录（2026-12-05 22:40-23:10，同二进制；本链未重跑）：mysqltest 8/8 PASS；3x isolated harness 617.55 / 577.35 / 582.75（median=582.75, range=40.20），3/3 passed=true、error_rate=0、16-bucket Recall@10=1.00 / NDCG@10=1.00、audit violations=0；17/17 源文件 SHA256 与本地 d5（源码同 bf844c995）一致；32 连接池泄漏探针 DIRTIED 40 / CHECKED 32 / BAD 0（qto/sql_mode/time_zone/isolation）。本链 not_run：远程重建、FINAL 绑定 8/8/harness、push、DELIVERED。",
-      "student_interpretation": "单次 575.70 属噪声，保留完整 M3；同二进制 3 轮中位 582.75 且门禁全过，不足以支持回退 M3。P2 A/B 未执行，只在 submission_state.p2_not_run 标记。"
+      "output": "docs-only FINAL assembly（本链实际执行）：round4-final from d5a98f648，merge db9231cfe（5 个 learning-report 文件，blob 全 MATCH），plan 断言/§6.9 修订，C19 追加，turn 60 订正，脱敏 0 真实凭证。LIVE 记录（2026-12-05 22:40-23:10，同二进制；本链未重跑）：mysqltest 8/8 PASS；3x isolated harness 617.55 / 577.35 / 582.75（median=582.75, range=40.20），3/3 passed=true、error_rate=0、16-bucket Recall@10=1.00 / NDCG@10=1.00、audit violations=0；17/17 源文件 SHA256 与本地 d5（源码同 bf844c995）一致；32 连接池泄漏探针 DIRTIED 40 / CHECKED 32 / BAD 0（qto/sql_mode/time_zone/isolation）。本链 not_run：远程重建、FINAL 绑定 8/8/harness、push、DELIVERED。 | 远程内容级复验：build up-to-date exit=0; gate 8/8; harness score=605.7 (static 310.85/update 294.85, error=0); quality 32/32 min=1.00; FINAL pushed origin/2026-competition-final (db9231cfe..23e9619c4). 提交级 FINAL 绑定未成立（remote HEAD 37f03ef, no git remote）。",
+      "student_interpretation": "测试层通过、交付分支已补推；构建为 up-to-date，未做 FINAL worktree 冷重建，因此只证明 17/17 源文件内容一致。post_deadline。"
     }
   ],
   "retrospective": {
@@ -749,7 +766,8 @@
       "item": "M2（缩减 HNSW 160KB arena vid buffer）",
       "status": "analyzed_not_implemented",
       "detail": "静态分析确认 ObArenaAllocator 为 O(1) 未初始化指针递增，无 CPU 机制且增加溢出风险，故未实施。"
-    }
+    },
+    "远程仓库无 git remote、HEAD 37f03ef；本轮 build 为 up-to-date，未做 FINAL 全新 worktree 冷重建，provenance 仅内容级（17/17 源文件）；harness 为单轮 605.7，不能替代三次中位数。"
   ],
   "commits": [
     {
@@ -786,14 +804,33 @@
       "sha": "d5a98f648",
       "timestamp": "2026-12-05T23:32:44+08:00",
       "title": "docs(agent): restructure conversation.json into 18 independent 1-to-1 evidence chains and refine plan notes"
+    },
+    {
+      "sha": "23e9619c412baef6d316b728b031cbe1a19105af",
+      "timestamp": "2026-12-06T00:21:35+08:00",
+      "title": "docs(agent): assemble round-4 FINAL submission"
     }
   ],
   "submission_state": {
-    "build_source_commit": null,
+    "build_source_commit": "23e9619c412baef6d316b728b031cbe1a19105af",
     "rebuild_performed": false,
     "delivered_commit": null,
-    "execution_mode": "post_deadline",
+    "delivered_note": "docs-only DELIVERED contains this record; SHA is in git log and the final workflow summary",
+    "source_match": true,
+    "source_provenance": "17/17 source files matched; remote has no git remote; content-level only; commit-level FINAL binding NOT established",
+    "gate_passed": true,
+    "harness_passed": true,
+    "score": 605.7,
+    "static_qps": 310.85,
+    "update_qps": 294.85,
+    "static_p99_ms": 126.2646,
+    "update_p99_ms": 132.6151,
+    "ready_p99_ms": 180.2566,
+    "recall_min": 1.0,
+    "ndcg_min": 1.0,
+    "official_branch_updated": true,
+    "official_branch": "origin/2026-competition-final",
     "p2_not_run": true,
-    "source_provenance": "17/17 source files matched; remote has no git remote"
+    "execution_mode": "post_deadline"
   }
 }
