@@ -66,6 +66,27 @@ int ObExprJsonContains::calc_result_typeN(ObExprResType &type,
   return ret;
 }
 
+namespace
+{
+class ObJsonContainsCandidateCtx : public ObExprOperatorCtx
+{
+public:
+  ObJsonContainsCandidateCtx()
+    : ObExprOperatorCtx(),
+      inited_(false),
+      is_null_(false),
+      cached_ret_(OB_SUCCESS),
+      candidate_()
+  {}
+  virtual ~ObJsonContainsCandidateCtx() override = default;
+
+  bool inited_;
+  bool is_null_;
+  int cached_ret_;
+  std::optional<rust::Box<common::json::Query>> candidate_;
+};
+} // namespace
+
 int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, ObDatum &res)
 {
   INIT_SUCC(ret);
@@ -73,18 +94,54 @@ int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, O
   ObEvalCtx::TempAllocGuard tmp_alloc_g(ctx);
   MultimodeAlloctor temp_allocator(tmp_alloc_g.get_allocator());
   std::optional<rust::Box<common::json::Query>> json_target;
-  std::optional<rust::Box<common::json::Query>> json_candidate;
+  std::optional<rust::Box<common::json::Query>> json_candidate_local;
+  const common::json::Query *candidate_ptr = nullptr;
+
   if (OB_FAIL(get_native_json_query(
           expr, ctx, temp_allocator, 0, json_target, is_null_result))) {
   } else if (!ObJsonExprHelper::is_convertible_to_json(expr.args_[1]->datum_meta_.type_)) {
     ret = OB_ERR_INVALID_TYPE_FOR_JSON;
     LOG_USER_ERROR(OB_ERR_INVALID_TYPE_FOR_JSON, 2, N_JSON_CONTAINS);
-  } else if (!is_null_result && OB_FAIL(get_native_json_query(
-                 expr, ctx, temp_allocator, 1, json_candidate, is_null_result))) {
+  } else if (!is_null_result) {
+    const bool can_cache_cand =
+        (expr.arg_cnt_ == 2)
+        && expr.args_[1]->is_const_expr()
+        && (expr.expr_ctx_id_ != ObExpr::INVALID_EXP_CTX_ID);
+    if (can_cache_cand) {
+      ObJsonContainsCandidateCtx *cand_ctx = static_cast<ObJsonContainsCandidateCtx *>(
+          ctx.exec_ctx_.get_expr_op_ctx(expr.expr_ctx_id_));
+      if (OB_ISNULL(cand_ctx)) {
+        if (OB_FAIL(ctx.exec_ctx_.create_expr_op_ctx(expr.expr_ctx_id_, cand_ctx))) {
+        }
+      }
+      if (OB_SUCC(ret) && OB_NOT_NULL(cand_ctx)) {
+        if (!cand_ctx->inited_) {
+          bool cand_null = false;
+          cand_ctx->cached_ret_ = get_native_json_query(
+              expr, ctx, temp_allocator, 1, cand_ctx->candidate_, cand_null);
+          cand_ctx->is_null_ = cand_null;
+          cand_ctx->inited_ = true;
+        }
+        ret = cand_ctx->cached_ret_;
+        if (OB_SUCC(ret)) {
+          if (cand_ctx->is_null_) {
+            is_null_result = true;
+          } else if (cand_ctx->candidate_.has_value()) {
+            candidate_ptr = &(**cand_ctx->candidate_);
+          } else {
+            is_null_result = true;
+          }
+        }
+      }
+    } else if (OB_FAIL(get_native_json_query(
+                   expr, ctx, temp_allocator, 1, json_candidate_local, is_null_result))) {
+    } else if (!is_null_result && json_candidate_local.has_value()) {
+      candidate_ptr = &(**json_candidate_local);
+    }
   }
 
   common::json::BoolResult comparison = common::json::BoolResult();
-  if (!is_null_result && OB_SUCC(ret) && expr.arg_cnt_ == 3) {
+  if (!is_null_result && OB_SUCC(ret) && OB_NOT_NULL(candidate_ptr) && expr.arg_cnt_ == 3) {
     JsonPathCache ctx_cache;
     JsonPathCache *path_cache = get_native_path_cache_ctx(expr.expr_ctx_id_, &ctx.exec_ctx_);
     path_cache = ((path_cache != NULL) ? path_cache : &ctx_cache);
@@ -100,11 +157,11 @@ int ObExprJsonContains::eval_json_contains(const ObExpr &expr, ObEvalCtx &ctx, O
       } else if (OB_FAIL(find_and_add_native_path_cache(
                      path_cache, json_path, path_val, 2, false))) {
       } else {
-        comparison = (*json_target)->contains_at_path(**json_candidate, *json_path);
+        comparison = (*json_target)->contains_at_path(*candidate_ptr, *json_path);
       }
     }
-  } else if (!is_null_result && OB_SUCC(ret)) {
-    comparison = (*json_target)->contains(**json_candidate);
+  } else if (!is_null_result && OB_SUCC(ret) && OB_NOT_NULL(candidate_ptr)) {
+    comparison = (*json_target)->contains(*candidate_ptr);
   }
 
   if (OB_FAIL(ret)) {
