@@ -67,12 +67,7 @@ static double calc_default_server_cpu(const double quota)
   double cpu = quota;
   if (0 == cpu) {
     int64_t n = get_cpu_count();
-    if (n <= 4)           cpu = 1;
-    else if (n <= 8)      cpu = 2;
-    else if (n <= 16)     cpu = 3;
-    else if (n <= 32)     cpu = 4;
-    else if (n <= 64)     cpu = 6;
-    else                  cpu = n / 10.0;
+    cpu = std::max<double>(1.0, static_cast<double>(n));
   }
   return cpu;
 }
