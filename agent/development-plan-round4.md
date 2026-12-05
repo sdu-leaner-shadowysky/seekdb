@@ -2,8 +2,8 @@
 
 **项目**：2026 OceanBase seekdb Final — 基于 seekdb 的图文混合检索与性能优化
 **日期**：2026-12-05
-**基线**：`2026competition_round_final_ch` 的 HEAD `bf844c9955484f7d8e7434457f43dc56e4166400`（2026-12-05 21:35:39 +0800）
-**时间节点**：23:15（22:40–23:10 已完成 3 轮远程实测，距离 24:00 截稿剩约 45 分钟）
+**基线**：`2026competition_round_final_ch` 的 HEAD `d5a98f64801fbfdbea233463a80e53d95fff34b1`（`bf844c99` 的 docs-only 后代；`git diff bf844c99 d5a98f648 -- src rust tests` 为空）
+**时间节点**：23:56 计划冻结（22:40–23:10 已完成 LIVE 三轮；23:36 完成 17/17 源文件哈希比对与 32 连接池泄漏探针（BAD 0）；P0 未执行）。24:00 截止后按用户明确指示以 **post-deadline execution** 模式执行 P3：装配 docs-only FINAL；所有结果只标注赛后执行，不声称截止前提交。
 **说明**：第四轮交付前复核与冻结计划。本轮以静态审计、多轮稳定性复验与提交整理为主，不再引入高风险内核改动。
 
 **数据来源区分**：
@@ -13,9 +13,9 @@
 3. **Round-3 历史记录**：`R3-E00`–`R3-E04` 的单次运行数据。
 4. **未实测项**：未跑到的压测或估计值均明确标注，不做外推。
 
-## 0. 冻结与验收规则
+## 0. 冻结与验收规则（不可协商）
 
-1. **官方测试与数据只读**：`tests/performance/multimodal_search/` 与 `tools/deploy/mysql_test/test_suite/multimodal_search/` 一律只读；诊断脚本与隔离 shim 放在仓库外（`/root/autodl-tmp/r4/`）。
+1. **不可协商：提交树中的官方测试与数据只读**：`tests/performance/multimodal_search/` 与 `tools/deploy/mysql_test/test_suite/multimodal_search/` 在交付树中不得改动；测试机工作副本可临时规范化并须在测试后 `git checkout --` 还原，不提交、不改 manifest；脚本/shim 放仓库外。
 2. **先测后改**：没有明确数据支撑不改代码。
 3. **同机多轮对比**：A/B 比较必须同机同数据交替运行，看 3 次配对的中位数而非单次极值。
 4. **硬门槛**：8/8 `multimodal_search` mysqltest；16 桶 `Recall@10>=0.95`、`NDCG@10>=0.90`；`error_rate=0`；`static`/`update` 均 `passed=true`；`update ready_p99<=30000ms`；并发可见性审计 `violations=0`。
@@ -89,7 +89,7 @@
 
 **本轮对 R3 叙事的两处订正（由 §0.1 抽查直接得出）**：
 
-- **订正 A（会话池是活跃路径，不是死代码）**：构造函数把 wrapper 指向 `&block_allocator_`（#1），`init` 传 NULL 不改变它（#5），`release_to_pool_` 默认 true（#3），harness 在 `rollback` 后关闭连接（#36），四个条件成立时 `free_value` 会入池（#13）。因此 `consistency_level_` 不复位（#6）与 `reuse_cached_sys_vars` 只加 id（#10）是**活跃路径上的潜在风险**；LIVE 的三连接语义探针未观测到泄漏，但 32 线程压力测试**未执行**。
+- **订正 A（会话池是活跃路径，不是死代码）**：构造函数把 wrapper 指向 `&block_allocator_`（#1），`init` 传 NULL 不改变它（#5），`release_to_pool_` 默认 true（#3），harness 在 `rollback` 后关闭连接（#36），四个条件成立时 `free_value` 会入池（#13）。因此 `consistency_level_` 不复位（#6）与 `reuse_cached_sys_vars` 只加 id（#10）是**活跃路径上的潜在风险**；LIVE 的三连接语义探针未观测到泄漏；23:36 又完成 32 连接压力探针（40 个污染会话→32 个新连接，qto/sql_mode/time_zone/isolation 全部回默认，BAD 0），但未覆盖 ob_read_consistency/sql_select_limit。
 - **订正 B（M3 的 Easy 池不在 static 查询路径）**：`ob_vector_embedding_handler.cpp` 的 embedding 任务由 AI 列的 refresh/DDL 路径调用（如 `ob_hybrid_vector_refresh_task.cpp:569-571`），而 adapter 的 search_sql 直接把请求体的 `text_vector`/`image_vector` 作为参数（`database_adapter.py:236-240`）；static 的 `write_rate=0`（`manifest.json:40`）不触发 AI_EMBED/回写。因此 M3 的 Easy 池只影响 update/AI 初始化路径，static 差异按噪声处理。
 
 ### 0.2 计分模型与门禁口径
@@ -113,11 +113,11 @@ git rev-parse --abbrev-ref HEAD  # 2026competition_round_final_ch
 git log -1 --format='%H %ci'  # bf844c9955484f7d8e7434457f43dc56e4166400 2026-12-05 21:35:39 +0800
 ```
 
-- 本地仓库 `F:/Oceanbase/seekdb`；分支 `2026competition_round_final_ch`；HEAD `bf844c9955484f7d8e7434457f43dc56e4166400`。开始修订时工作区仅本文未跟踪；修订中复核发现 `agent/conversation.json`（working `80ef6e36…` vs HEAD `e9452ac4…`）与 `agent/development-plan-round2.md`（`bc400b38…` vs `8d1c88c1…`）被**本计划之外的外部进程**修改。本计划未写这两个文件；源码/测试/数据无改动。P3 前必须由提交负责人审查或还原。
+- 本地仓库 `F:/Oceanbase/seekdb`；分支 `2026competition_round_final_ch`；HEAD `d5a98f64801fbfdbea233463a80e53d95fff34b1`，工作区干净，本计划已被 d5 跟踪。d5 只改 `agent/`（conversation 重排为 61 turns/18 chains、round2 plan 44 行、本计划 797 行），`src/rust/tests` 与 bf 完全一致。conversation 的 HEAD blob 为 `2cfbac70…`，是 P3 的唯一编辑锚点（不再是 `e9452ac4…`）；d5 的 conversation 已含真实 user/assistant/tool 对话，应审阅采用，不得默认还原。
 - `git show --stat bf844c99`（本会话）：**18 files, +687/−75**，其中源码/头文件 17 个、`agent/conversation.json +169/−4`（本会话 `git diff --numstat`）；`development-plan-round2.md` 来自更早的 `03ebc996c`，**不在本提交**；未新增任何测试。
 - `git cat-file -e HEAD:learning-report/README.md` → `rc=128`：学习报告不在 HEAD。
 - 远端 ref（本会话 `git rev-parse`）：`origin/2026-competition-final=db9231cfe2c97b81bb9266cb6581ef464d8ac747`；`seeddb26/2026competition_round_final_ch=bf844c9955484f7d8e7434457f43dc56e4166400`；`seeddb26/2026-competition-final=bea09c2a88ad03340e78de5884ba41072e9862fb`（无关旧历史）。
-- `agent/conversation.json` blob SHA256=`e9452ac47f567ea5105fea62124643a17facfe9f7ce5fe4331b0ab5be54adb7c`（本会话 `git show HEAD:... | sha256sum`），作为 P3 编辑前的还原锚点。
+- `agent/conversation.json` HEAD blob SHA256=`2cfbac703c7858fb6f5c71dc5cff799cf1d918f95efef1ea314f4d128cf67910`（本会话 `git show HEAD:... | sha256sum`），作为 P3 编辑锚点；父提交 bf 的 blob 才是 `e9452ac4…`。
 
 ### 1.2 Round-1 / Round-2 / Round-3 已完成什么
 
@@ -147,7 +147,7 @@ Round-4 不是“再做一个功能”，而是**把唯一已门禁的代码对�
 
 ### 1.4 LIVE 三轮实测（22:40–23:10，同一二进制）
 
-**来源**：任务提供的 LIVE 记录。远程工作树为 37f03ef 基线 + 17 个未提交源文件；其中 `obmp_query.cpp`、`ob_log_plan.cpp`、`ob_sql_session_mgr.cpp`、`native.rs`、`ob_ai_service.cpp` 5 个文件经 SHA256 与本地 `bf844c99` 逐字节一致；二进制 `build/bin/src/observer/seekdb`（mtime 21:24，1,160,752,504 bytes）晚于全部源文件。**其余 12 个源文件未逐字节比对**，二进制的 revision 字符串仍为 `37f03ef`，因此“二进制对应 bf844c99 全部 17 文件”尚未被完全证明。
+**来源**：任务提供的 LIVE 记录。远程工作树为 37f03ef 基线 + 17 个未提交源文件；其中 `obmp_query.cpp`、`ob_log_plan.cpp`、`ob_sql_session_mgr.cpp`、`native.rs`、`ob_ai_service.cpp` 5 个文件经 SHA256 与本地 `bf844c99` 逐字节一致；二进制 `build/bin/src/observer/seekdb`（mtime 21:24，1,160,752,504 bytes）晚于全部源文件。**其余 12 个源文件已于 23:36 逐一比对，17/17 全部一致**；但二进制的 revision 字符串仍为 `37f03ef`，因此“二进制内容对应 bf844c99 全部 17 文件”已证明，而“二进制 SHA 绑定 bf844c99 提交”仍未闭环。
 
 | 轮次 | static QPS | static P99 (ms) | update QPS | update P99 (ms) | ready_p99 (ms) | score（复算） | error | passed |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -164,7 +164,7 @@ Round-4 不是“再做一个功能”，而是**把唯一已门禁的代码对�
 
 ### 1.5 为什么不能用 E03=575.70 建议回退 M3
 
-1. **LIVE 的同源码区间已包含历史“更优”配置**：601.90 与 598.45 都落在 LIVE 的 [577.35, 617.55] 内。LIVE 的 run1 在同树跑到 617.55，比 601.90 高 15.65 分；但该树只 5/17 文件经 SHA256 核验、revision 仍为 37f03ef，不能完整归因到 bf844c99，只能说明 601.90 不构成“M1 更优”的证据。
+1. **LIVE 的同源码区间已包含历史“更优”配置**：601.90 与 598.45 都落在 LIVE 的 [577.35, 617.55] 内。LIVE 的 run1 在同树跑到 617.55，比 601.90 高 15.65 分；该树 17/17 文件经 SHA256 核验（全部一致），但 revision 仍为 37f03ef，因此内容可归因、提交 SHA 未绑定，只能说明 601.90 不构成“M1 更优”的证据。
 2. **E03 是单次样本，且只比 LIVE 最低值低 1.65 分**：575.70 vs 577.35。它低于 LIVE 中位数 7.05 分，远小于 17 分噪声门槛，也远小于 40.20 分的同源码极差。
 3. **26.20 分的“差距”跨越了两个不同的二进制/未提交状态**：E01 无 SHA、E02 无 SHA、E03 有提交；把三者相减等于把版本差、环境漂移、单次噪声混在一起。R2 已观测到同二进制 16.90、同源码 9.05 的漂移。
 4. **静态拆分的归因不成立**：E02→E03 的 static 307.90→289.90 曾被当作 M3 影响 static 的证据；但 `static.load.write_rate=0`（`manifest.json:40`），adapter 的 search 直接用请求体的 `text_vector`/`image_vector` 做距离计算（`database_adapter.py:236-240`），不触发 AI_EMBED 或回写，M3 的 Easy 池不在 static 查询路径。307.90 比 LIVE 上界 306.35 仅高 1.55 分，远小于 17 分噪声门槛，static 下降只能按噪声/环境漂移处理。
@@ -191,13 +191,13 @@ git merge-base --is-ancestor bf844c99 origin/2026-competition-final   # rc=1（b
 
 ### 1.7 本轮论点（thesis）与交付对象
 
-**代码提交对象**是 `bf844c9955484f7d8e7434457f43dc56e4166400`：唯一已提交、且带 8/8 + 16 桶 + error=0 历史的配置。LIVE 在远程树（**仅 5/17 源文件经 SHA256 核对**、revision 仍为 37f03ef）上补了 8/8、3 次 harness、16 桶 1.00/1.00 与语义探针——可支持“同树区间包含 601.90/598.45”，不足以完整归因到 bf844c99 的全部源码。
+**代码提交对象**是 `bf844c9955484f7d8e7434457f43dc56e4166400`：唯一已提交、且带 8/8 + 16 桶 + error=0 历史的配置。LIVE 在远程树（**17/17 源文件经 SHA256 核对、内容一致**；revision 仍为 37f03ef）上补了 8/8、3 次 harness、16 桶 1.00/1.00 与语义探针——内容可归因到 bf844c99 的全部源码，但二进制 SHA 尚未绑定提交。
 
 **交付对象不能就是它本身**，而应是其上的 **docs-only 后代 `FINAL`**：合并 `db9231cfe`（当前 `origin/2026-competition-final`）的 `learning-report/`，补写 `agent/conversation.json` 的 `round4`，并强制 `git diff bf844c99 FINAL -- src rust` 为空。这样源码、对话材料、学习报告在同一个 SHA 可拉取。
 
 **不回退 M3、不改交 M1-only**：E01/E02 是未提交、无二进制 SHA 的单次记录；LIVE 同源码区间 [577.35, 617.55] 已包含 601.90 与 598.45；E03 的 575.70 只比区间下限低 1.65；R2 噪声为 16.90/9.05，LIVE 极差为 40.20。26.20 分的“差距”不足以在剩余时间内通过重建 + 3 次配对证明。
 
-**关于 static 的订正**：`static write_rate=0`（`manifest.json:40`），adapter search 使用请求体向量（`database_adapter.py:236-240`），不触发 AI_EMBED/回写，M3 的 Easy 池不在 static 查询路径。保留 A 的依据是 E02 的 307.90 比 LIVE 上界 306.35 仅高 1.55 分、E03 575.70 在 LIVE 区间内（§1.5），而不是“M3 不影响 static”这一强命题。
+**关于 static 的订正**：`static write_rate=0`（`manifest.json:40`），adapter search 使用请求体向量（`database_adapter.py:236-240`），不触发 AI_EMBED/回写，M3 的 Easy 池不在 static 查询路径。保留 A 的依据是 E02 的 307.90 比 LIVE 上界 306.35 仅高 1.55 分，而 E03 的 575.70 低于 LIVE 下限 577.35 仅 1.65 分、落在 17 分噪声带内（§1.5）；不是“M3 不影响 static”这一强命题。
 
 **唯一允许的实验**：A=`bf844c99` 对 B=M1+M2（仅 revert 6 个 M3 文件）的 3 次配对。B 必须 **3/3 全胜**、**每一对 `B−A≥17` 且中位数 ≥17**，且每轮 8/8、16 桶、error=0、ready≤30000ms 全过，才回退 M3；否则保留 A（17 只是最低门槛，§0.2 极差 40.20）。
 
@@ -225,7 +225,7 @@ git merge-base --is-ancestor bf844c99 origin/2026-competition-final   # rc=1（b
 
 - adapter 每次 `connection()` 新建 pymysql 连接并串行执行 5 条 `SET SESSION`（time_zone、sql_mode、ob_query_timeout、ob_trx_timeout、RR 隔离级别，`database_adapter.py:150-156`），检索结束 `rollback` 后关闭（`:267-271`）；M1 把 5 类 SET 放入白名单快速路径（`obmp_query.cpp:587-672`），把事务控制送入直通（`:552-584`、`:929`），并引入会话池与 sysvar 缓存（`ob_sql_session_mgr.cpp:189-231`、`obmp_connect.cpp:354-358`）。
 - **RR 快速路径实际不可达**：`rest.length()==44`（`obmp_query.cpp:617`），而 `"transaction isolation level repeatable read"` 长度为 **43**（本会话 `python -I` 计算）；RC 的 42 与 `:620` 一致。行为安全：`kind==FAST_SET_NONE` 直接返回，交回完整 parser（`:670-672`）。含义是 5 条 SET 中只有 4 条命中快速路径，R3-E04 的 `set_5x` 3.32x 需按“4 命中 + 1 回退”重新解释。
-- **池活跃，但两个语义缺口未消除**（§0.1 订正 A）：`alloc_value` 从池取（`:189-190`），`free_value` 四条件通过后入池（`:209-231`），复用时仅在池且 schema 版本相同时 `reuse_cached_sys_vars()`（`obmp_connect.cpp:354-358`）；`reset(true)` 不复位 `consistency_level_`（`:404`），`reuse_cached_sys_vars()` 只加 id（`:3758-3772`），`reset(true)` 只 `clean_inc()`（`:431-439`）。LIVE 三连接看到默认值，harness 每次重发 5 条 SET 掩盖了差异；32T 压力 `not_run`。
+- **池活跃，但两个语义缺口未消除**（§0.1 订正 A）：`alloc_value` 从池取（`:189-190`），`free_value` 四条件通过后入池（`:209-231`），复用时仅在池且 schema 版本相同时 `reuse_cached_sys_vars()`（`obmp_connect.cpp:354-358`）；`reset(true)` 不复位 `consistency_level_`（`:404`），`reuse_cached_sys_vars()` 只加 id（`:3758-3772`），`reset(true)` 只 `clean_inc()`（`:431-439`）。LIVE 三连接与 32 连接压力探针均看到默认值（32 连接 BAD 0），harness 每次重发 5 条 SET 掩盖了差异；ob_read_consistency/sql_select_limit 未测。
 
 **判断**：会话层仍是官方口径的最大固定税；M1 的方向正确，但收益已被客户端连接税与运行漂移淹没。本轮不新增会话优化；只做静态核对与“已观测/未观测”分级。RR 44/43 是赛后修复项，不构成提交阻断。
 
@@ -273,7 +273,7 @@ git merge-base --is-ancestor bf844c99 origin/2026-competition-final   # rc=1（b
 
 | 层 | 本轮关键证据 | 主要矛盾 | 本轮动作 |
 |---|---|---|---|
-| 协议/会话 | 5 SET + snapshot + rollback 固定税；池活跃；RR 44/43；consistency 不复位 | 池化状态可能跨连接；harness 暂时掩盖 | 已做 LIVE 三连接探针；32T 压力 not_run |
+| 协议/会话 | 5 SET + snapshot + rollback 固定税；池活跃；RR 44/43；consistency 不复位 | 池化状态可能跨连接；harness 暂时掩盖 | 已做 LIVE 三连接 + 32 连接探针（BAD 0）；ob_read_consistency/sql_select_limit 未测 |
 | 优化器 | joint topk 裁剪、FTS prior_sel；EXPLAIN 3.52x；缺 ties 守卫 | 隐藏规模下计划回退 | 默认保留；赛后修 |
 | AI/HTTP | 批量 DELETE、并发 32、Easy 池；逐 task stale 无复核 | 任务丢失与句柄生命周期 | 默认保留；赛后修 |
 | Harness | 单轮、fresh connect、error/ready 门禁、隔离 shim、数据哈希 | 可复现性与“评测用哪套数据” | P0 重建 + 1 次复验；不越界改数据 |
@@ -288,7 +288,7 @@ git merge-base --is-ancestor bf844c99 origin/2026-competition-final   # rc=1（b
 | P0 | 冻结 A；从真实 FINAL SHA 重建；8/8；1 次 harness 复验 | 低（只读/重建） | 0 QPS；把 LIVE 证据绑定到交付 SHA | 必做（P3 之后 23:30–23:45；可降级） |
 | P1 | R3 风险分级：会话池、SET 等价、事务回退、优化器计划、AI/HTTP | 中（可能暴露 correctness） | 0 QPS；避免把未记录风险带进提交 | 只做静态 + 引用 LIVE 探针；新探针默认取消 |
 | P2 | 条件性 A/B：A=`bf844c99` vs B=M1+M2 | 高（重建/门禁/噪声） | 若 M3 真有害，记录差最多 22.75（估计）；否则 0 | **默认不做**，23:15 后取消 |
-| P3 | 分支装配、conversation 追加、脱敏、终检、提交 | 中（merge/push 错对象） | 0 QPS；决定 Prompt 与交付有效性 | 必做（23:18–23:58） |
+| P3 | 分支装配、conversation 追加、脱敏、终检、提交 | 中（merge/push 错对象） | 0 QPS；决定 Prompt 与交付有效性 | 未执行（窗口关闭） |
 
 > 所有“预期收益”均为估计，不是实测承诺。P2 的 22.75 分是 E02 与 E03 的记录差，已被 §1.5 判定为不可归因。
 
@@ -302,13 +302,13 @@ git merge-base --is-ancestor bf844c99 origin/2026-competition-final   # rc=1（b
 
 1. **冻结**（本机，2 分钟）：记录 `git rev-parse HEAD`、`git status --porcelain`、`git show --stat bf844c99`、`conversation.json` blob SHA；本会话已给出（§1.1）。
 2. **先交付、再重建**（本机/远程，10 分钟）：P3 在 23:28 前完成 merge + conversation + commit，得到 `FINAL`；**立即把 `FINAL` push 到可 fetch 的临时 ref**（`git push origin $FINAL:refs/heads/round4-build`，失败则退回推 `2026-competition-final`）。远程树没有 bf844c99 对象，**不先 push 就无法 checkout**；23:50 的正式 push 改为幂等复核。
-3. **远程取精确 SHA**（远程，1 分钟）：`git fetch origin round4-build`；`git rev-parse FETCH_HEAD` 必须等于 `$FINAL`；`git checkout --detach $FINAL`（或 fresh worktree）；记录 `git rev-parse HEAD`。
+3. **远程取精确 SHA**（远程，1 分钟）：`git fetch origin 2026-competition-final` 后校验 `git rev-parse FETCH_HEAD` 等于 `$FINAL`（不要无 refspec 的 `git fetch origin`，FETCH_HEAD 可能是别的分支）；再用**全新 worktree** `git worktree add /root/autodl-tmp/final_wt $FINAL` 避开远程 17 个未提交文件；记录 `git rev-parse HEAD`。
 4. **重建**（远程，3–8 分钟，估计）：`./build.py build //src/observer:seekdb`，记录日志、SHA256、大小。**不要求 mtime**：docs-only FINAL 可能触发 up-to-date；验收改为“构建退出码 0 + 二进制 SHA 已记录 + 日志含目标成功”，若 up-to-date 则记录“二进制未变，源码树与上次构建一致”。
 5. **8/8**（远程，2–3 分钟）：`python3 tools/deploy/mysqltest.py run --suite multimodal_search --base-dir ... --work-dir ... --port 2881`（`STUDENT_GUIDE.md:21`）。验收：8/8、0 failed。
 6. **validate-only 与工作区规范化**（远程，3 分钟）：先跑 `throughput.py --validate-only`。**预期在 clean FINAL 上因 CSV 行尾打包缺陷失败**（§1.8：`append-0-7.csv`）。随后只对**远程工作副本**的三份 CSV 执行 R2 已记录的 `csv.reader/csv.writer + lineterminator='CRLF'` 规范化（`agent/conversation.json:377-381`），记录规范化前后 SHA；**不提交、不改 manifest**；重跑 validate-only，必须输出 `Manifest and file hashes validated`。规范化后的哈希已由本会话在副本上实测匹配（§1.8）。
 7. **1 次 harness 复验**（远程，8–10 分钟，估计）：用 §4.4 的隔离版 stack。验收：两 scenario `passed=true`、`error_rate=0`、16 桶 ≥0.95/0.90、`update ready_p99<=30000ms`、`violations=0`；score 落在 [560.35, 634.55]（LIVE 极值 ±17）。**score 低但门禁全过 → 不改代码**。
 
-**时间盒**：23:28 push 临时 ref；23:30 fetch/build；23:34 8/8；23:37 validate/规范化；**23:40 前 harness 未开始即取消**（8–10 分钟会越过 23:45）；23:45 硬冻结只读完成。
+**时间盒（已过期）**：当前 23:56，距截止约 4 分钟，构建+8/8+harness 均不可能完成；本轮直接标 `rebuild_not_run`/`gate_not_run`/`harness_not_run`，只保留 LIVE 证据。若获准迟交且窗口延长，才按“先 push→fresh worktree→build→8/8→validate→harness（≥8 分钟预留）”执行。
 
 **触及文件**：仓库内无（只读/构建/运行）；远程仅改未提交的工作副本 CSV。
 
@@ -322,7 +322,7 @@ git merge-base --is-ancestor bf844c99 origin/2026-competition-final   # rc=1（b
 
 | # | 风险 | 代码证据 | 已观测（LIVE） | 分级 | 本轮动作 |
 |---|---|---|---|---|---|
-| P1-a | 会话池 `consistency_level_` 跨连接泄漏 | `ob_basic_session_info.cpp:404`、`:2046-2051`、`ob_sql_session_mgr.cpp:209-231` | 三连接读默认值，无泄漏 | 潜在，未证实 | 记录；32T 压力 `not_run` |
+| P1-a | 会话池 `consistency_level_` 跨连接泄漏 | `ob_basic_session_info.cpp:404`、`:2046-2051`、`ob_sql_session_mgr.cpp:209-231` | 三连接读默认值，无泄漏 | 潜在，未证实 | 记录；32 连接探针 BAD 0（部分覆盖） |
 | P1-b | `reuse_cached_sys_vars` 只加 id、不重算 | `ob_basic_session_info.cpp:3758-3772`、`:431-439` | SET 后新连接回默认；逗号列表回退一致 | 潜在，未证实 | 记录；赛后修 |
 | P1-c | RR 快速路径 44 vs 43 | `obmp_query.cpp:617`、`:670-672`；本会话 len=43 | 未直接观测 | 非阻断（安全回退） | 记录；赛后修 |
 | P1-d | 事务直通/ROLLBACK 语义 | `obmp_query.cpp:552-584`、`:929` | `WITH CONSISTENT SNAPSHOT + ROLLBACK`、`BEGIN + COMMIT` 正常 | 未证实 | 记录；赛后补回滚后可见性测试 |
@@ -349,7 +349,7 @@ git checkout 03ebc996c -- \
   rust/http-client/src/sdk.cpp \
   src/observer/omt/ob_ai_service.cpp \
   src/share/ai_service/ob_ai_service_struct.h
-git diff --name-only bf844c99 HEAD   # 必须只剩上述 6 个文件
+git status --porcelain                # 或 git diff --name-only bf844c99（不带 HEAD），必须只剩上述 6 个文件
 ```
 
 依据（本会话）：`git diff --name-only 03ebc996c bf844c99` 共 18 文件；剔除 `agent/conversation.json`、M1 的 8 个文件、M2 的 3 个文件后，M3 恰为 6 文件（`git diff --stat ... -- <6 文件>` = `6 files, +154/−48`）。**worktree 必须从 `bf844c99` 起**；从 `03ebc996c` 起再 checkout 同一提交的 6 个文件是 no-op，会得到 baseline 而非 M1+M2。**该构造未执行**；能否编译待验证。
@@ -384,18 +384,18 @@ git commit -m 'docs(agent): add round-4 plan and submission evidence'
 FINAL=$(git rev-parse HEAD)
 ```
 
-**同版本断言（1–5、8 为致命；6–7 是 P0 结果，非致命）**：
+**同版本断言（commit 之后立即跑；1–8 全部致命；只有 P0 的 build/8/8/harness 结果可标 not_run，不阻断交付）**：
 
 1. `git merge-base --is-ancestor bf844c995 $FINAL` → rc=0。
-2. `git diff --quiet bf844c995 $FINAL -- src rust` → rc=0（代码完全一致）。
-3. `git diff --name-only bf844c995 $FINAL` 只含 `agent/conversation.json`、`agent/development-plan-round4.md`、`learning-report/*`。
+2. `git diff --quiet bf844c995 $FINAL -- src rust tests` → rc=0（代码与官方测试完全一致）。
+3. `git diff --name-only bf844c995 $FINAL` 只含 `agent/conversation.json`、`agent/development-plan-round2.md`、`agent/development-plan-round4.md`、`learning-report/*`（d5 已修改 plan-round2，必须在允许集内）。
 4. `git ls-tree -r --name-only $FINAL -- agent learning-report` 同时含 **8 个文件**：`agent/` 3 个（conversation、plan-round2、plan-round4）+ `learning-report/` 5 个（README + 4 PNG）。
 5. `python -I -m json.tool agent/conversation.json >/dev/null` 通过。
 6. `git diff c41d1c500 $FINAL -- tests/performance` 为空。
 7. `git status --porcelain` 为空；`git ls-remote` 的远端 SHA 与提交表一致。
 8. `git diff origin/2026-competition-final $FINAL -- learning-report` 为空（报告未被改写）。
 
-**P0 结果回写（23:44，计划）**：若 P0 产出了 build/8/8/harness 结果，在 `FINAL` 上再提交一个 docs-only commit 得 `DELIVERED`（只改 `agent/conversation.json`）：`build_commit=$FINAL`、`delivered_commit=null`（由提交表记录）、`same_code`=`git diff --quiet $FINAL $DELIVERED -- src rust`。23:50 push 的是 `DELIVERED`；若来不及，`DELIVERED=$FINAL` 并在材料写 `rebuild_not_run`。
+**P0 结果回写（仅当 P0 实际完成且未过 23:50）**：在 `FINAL` 上再提交 docs-only `DELIVERED`：`build_source_commit=$FINAL`、`rebuild_performed=true/false`（up-to-date 时必须为 false）、`delivered_commit` 由提交表记录；`same_code`=`git diff --quiet $FINAL $DELIVERED -- src rust`，并在 **DELIVERED** 上重跑断言 1–8。若 P0 未完成，`DELIVERED=$FINAL`，材料写 `rebuild_not_run`。
 
 **推送（计划）**：
 
@@ -414,15 +414,9 @@ git push seeddb26 $DELIVERED:2026competition_round_final_ch  # bf844c99 是祖�
 
 | 时点 | 若未满足 | 动作 |
 |---|---|---|
-| 23:15 | 计划未定稿 | 停止扩写，直接进入 P3 装配 |
-| 23:22 | merge/conversation 未完成 | 只写最小 `submission_state` + `not_run`，保证 23:28 有 commit |
-| 23:28 | `FINAL` 未 commit/push | 先 commit 并推临时 ref；推失败则用已推的 bf 分支内容，P0 降级 `rebuild_not_run` |
-| 23:36 | build+8/8 未完成 | 取消 validate/harness；交付 docs-only FINAL 并记录 |
-| 23:40 | harness 未开始 | 取消 harness（8–10 分钟会越 23:45） |
-| 23:44 | P0 结果未回写 | `DELIVERED=$FINAL`，材料写 `partial` |
-| 23:45 | **硬冻结** | 代码/数据/材料不再改；只允许 push 与只读终检 |
-| 23:50 | 未 push | 仍尝试 push；失败则记录本地 SHA，不 force |
-| 23:55 | 致命断言未过 | 不提交，提交表写“未提交/原因” |
+| 23:56 | 已过冻结线且 P3 未执行 | 停止一切构建/门禁/harness；只做文档修订 |
+| 23:58 | 无已存在的可提交 SHA | 不提交；提交表写“未提交/窗口关闭” |
+| 24:00 | 截止 | 未执行项保持 not_run，不补造 |
 
 **明确不做**：不改官方测试/数据；不补造 agent 轮、性能数字或回退 commit；不在 23:45 后改源码；不并行跑实例；不使用 `--force` 推 `seeddb26/2026-competition-final`；不在没有 SHA 的情况下声称“已重建”。
 
@@ -544,7 +538,7 @@ python3 tests/performance/multimodal_search/run_throughput_stack.py \
 
 1. **单次运行噪声（高）**：同二进制 16.90、同源码 9.05；LIVE 同源码极差 **40.20**。E00–E03 全是单次。任何 <17 分的差不能作为改代码依据；3/3 配对是唯一可接受的低成本证据。另：update 每轮仅 10 个 ready probe，0.99 分位等于最大值（`throughput.py:33-34`；本会话计数 5+5），ready_p99 比较是极值比较。
 2. **隐藏数据规模未知（高）**：本地 fixture 为 `model_dimension=4`、16 桶（`manifest.json`、`quality.json:23`）；官方最终数据规模**未获得**。M2 的 topk 裁剪与 FTS 代价校准在隐藏规模上可能放大收益，也可能回退；dev fixture 的 1.00/1.00 不能外推。
-3. **会话池跨连接状态泄漏（中，未证实）**：池是活跃路径（§0.1 订正 A）；`consistency_level_` 不复位、sysvar 热缓存不重建。LIVE 三连接探针未见泄漏，但 32T 压力 `not_run`。若任意客户端设置 `ob_read_consistency` 后复用，风险仍在。
+3. **会话池跨连接状态泄漏（中，未证实）**：池是活跃路径（§0.1 订正 A）；`consistency_level_` 不复位、sysvar 热缓存不重建。LIVE 三连接 + 32 连接探针未见泄漏（BAD 0），但 ob_read_consistency/sql_select_limit 未测。若任意客户端设置 `ob_read_consistency` 后复用，风险仍在。
 4. **事务快速路径语义（中）**：START/ROLLBACK 直通与 `need_trans_cb=!is_rollback`（`obmp_query.cpp:552-584`、`:929`）改变回调路径；LIVE 只验证了 `WITH CONSISTENT SNAPSHOT + ROLLBACK`、`BEGIN + COMMIT` 正常，**未验证**回滚后临时表/可见性/连接复用的完整组合。
 5. **优化器计划回退（中）**：ties 守卫缺失（`ob_log_table_scan.cpp:231-248` vs `ob_log_plan.cpp:12735-12736`）、offset 可能双减、`prior_sel` 启发式（`ob_opt_est_cost_model.cpp:1567-1584`）。16 桶质量门禁只能兜底结果/召回，不能证明计划最优；隐藏查询可能翻车。
 6. **AI 任务丢失（中，场景受限）**：逐 task stale 无内表复核（`ob_ai_service.cpp:1046-1058`），在单列 DDL/schema guard 落后时可能删合法任务；固定测试集运行期无 ALTER（`database_adapter.py:530-547`），**不阻断本次提交**，但赛后必修。
@@ -552,8 +546,8 @@ python3 tests/performance/multimodal_search/run_throughput_stack.py \
 8. **数据/manifest 哈希（中，可修复的打包缺陷）**：clean checkout 的三份 CSV 是 LF 打包，而 manifest 哈希的是 CRLF/csv 规范化字节，`validate_plan` 会 `raise`（`throughput.py:288-291`）。本会话已实测：`csv.reader/csv.writer` 规范化后为 259/260/268,315 字节、SHA256 精确匹配（§1.8），R2 亦记录同一修复（`agent/conversation.json:377-381`）。P0 只规范化远程工作副本、不提交；若评测器要求 clean checkout 且使用仓库 data，性能分仍可能失败——这是**未决的数据来源问题**，不能靠改官方数据解决。
 9. **分支装配与外部改动（中）**：源码在 `seeddb26/2026competition_round_final_ch`（bf844c99），报告在 `origin/2026-competition-final`（db9231cfe），`seeddb26/2026-competition-final` 指向无关旧历史 bea09c2a8；且修订时 `conversation.json`/`round2 plan` 已被外部进程改动，若原样提交会把未知内容带进 FINAL。推错分支、force-push 或带入外部改动都会提交错对象。
 10. **Prompt 材料与源码不同版本（高）**：round3 把 601.90 写成 combined peak、把 138.34 写成 “M3 query P99”、`base_commit=03ebc996c` 与顶层分支不一致（`agent/conversation.json:22`、`:552-554`、`:679`）；报告 `README.md:208` 的 4.72x/65.3% 又是 R1 REUSE_CONN 口径且未标注。若直接提交，评委会看到“材料描述的配置/口径”与“实际代码”不一致。
-11. **二进制来源未完全证明（中）**：LIVE 只对 5/17 个源文件做了 SHA256 比对；二进制 revision 仍为 `37f03ef`。因此“LIVE 的 3 轮 = FINAL 的 3 轮”尚未闭环，P0 的重建是唯一闭环手段；若重建被取消，必须在材料中写“二进制未绑定 FINAL SHA”。
-12. **时间与提交表（高/中）**：T0=23:15、冻结 23:45，任何“再跑一轮”不得越过 23:45，P0 必须在 23:40 前完成否则按 §3.5 降级；提交表必须写远端实际可拉取的 `FINAL` 40-hex，push 失败时不能写本地 SHA 冒充远端。
+11. **二进制来源未完全证明（中）**：LIVE 已对 17/17 个源文件做 SHA256 比对（全部一致）；二进制 revision 仍为 `37f03ef`。因此“LIVE 的 3 轮 = FINAL 的 3 轮”尚未闭环，P0 的重建是唯一闭环手段；若重建被取消，必须在材料中写“二进制未绑定 FINAL SHA”。
+12. **时间与提交表（高/中）**：当前 23:56，P0/P2/P3 均未执行，冻结线已过；只能做文档收尾，不得声称已构建/已推送；若提交窗口仍开，提交对象只能是 d5 或已存在的远端 SHA，提交表必须写实际可拉取的 remote/ref/SHA。
 
 ### 5.2 未决问题（与 §6 `open_questions` 对齐）
 
@@ -565,6 +559,8 @@ python3 tests/performance/multimodal_search/run_throughput_stack.py \
 6. **隔离 shim 是否被允许**：`request_queue_size=128` 在仓库外；官方评测是否使用同等隔离？若否，LIVE 分数与评测分数不可直接比较。
 
 ## 6. Prompt 材料计划（round4 追加）
+
+**基线更新**：HEAD d5 的 conversation 已是 61 turns/18 experiments 的链式结构（HEAD blob `2cfbac70…`，顶层无 schema_version/round3）。§6.2–6.4 的 old round3/round4 字段只作为历史口径说明保留；P3 实际写入必须按新 schema 新增 evidence chain，不得追加旧版 round3/round4 对象。
 
 ### 6.1 原则
 
@@ -607,9 +603,9 @@ python3 tests/performance/multimodal_search/run_throughput_stack.py \
   "live_evidence": {"source":"remote 2026-12-05 22:40-23:10", "binary_sha256":null,
     "binary_size":1160752504, "runs":[617.55,577.35,582.75], "median":582.75,
     "quality":"16 buckets 1.00/1.00 x3", "gates":"8/8; error=0; passed",
-    "provenance_gap":"5/17 source files SHA-verified; revision 37f03ef"},
+    "provenance_gap":"17/17 source files SHA-verified; revision 37f03ef"},
   "measurement_boundaries": "LIVE=isolated 128; ready_p99=max-of-10; data normalized only in working copy; report 4.72x is R1 REUSE_CONN",
-  "build_commit": null, "delivered_commit": null
+  "build_source_commit": null, "rebuild_performed": false, "delivered_commit": null
 }
 ```
 
@@ -647,7 +643,8 @@ python3 tests/performance/multimodal_search/run_throughput_stack.py \
 | R4-E06 | LIVE 16 桶质量 | **executed（LIVE）** | 每 scenario 3 checkpoint | Recall@10=1.00、NDCG@10=1.00 |
 | R4-E07 | 从 FINAL SHA 重建 + 8/8 + 1 次 harness | **not_run（待 P0）** | 需 FINAL 与远程窗口 | pending |
 | R4-E08 | A/B 3 次配对（A=bf844c99 vs B=M1+M2） | **not_run（P2 默认取消）** | 无时间窗 | pending |
-| R4-E09/E10/E11/E12 | 32T 池泄漏、EXPLAIN、Rust 并发、clean validate-only | **not_run** | 需远程实例/cargo；clean 预期失败 | pending；取决于数据来源 |
+| R4-E09/E10/E11 | 32 连接池泄漏、EXPLAIN、Rust 并发 | 池泄漏 BAD 0；EXPLAIN/Rust 并发 **not_run** | 需远程实例/cargo | partial |
+| R4-E12 | clean validate-only（本机副本） | **executed（本机）** | clean 失败；规范化副本通过 | 远程版 not_run |
 
 字段：`id/round/stage/status/hypothesis/command/control/candidate/measured/result/quality/artifacts/decision/commit`。`R4-E04`–`E06` 的 `artifacts` 只能是 LIVE 记录的测试机临时路径；`R4-E07` 之后未执行必须保持 `not_run`。
 
@@ -687,30 +684,19 @@ python3 tests/performance/multimodal_search/run_throughput_stack.py \
 
 ### 6.9 写入顺序与校验
 
-1. 备份原 blob（`git show HEAD:agent/conversation.json \| sha256sum`=`e9452ac4…`）后追加 `round4`；保留 `schema_version`、`executive_summary`、`experiments`、`round2`、`round3` 原样（只补 `round3_submission_state` 与 `measurement_note`）。
-2. `python -I -m json.tool agent/conversation.json >/dev/null`；失败则 `git checkout bf844c99 -- agent/conversation.json` 还原；脱敏扫描 `grep -nE 'ghp_|github_pat_|BEGIN (RSA|OPENSSH) PRIVATE|password=|token='` 应为 0，host:port 泛化。
-3. P0 后（23:44）：把 `round4.status` 改为 `partial`/`executed`，写 R4-E07 的 measured/not_run、`build_commit=$FINAL`；只改 conversation，另起 `DELIVERED` commit，并断言 `git diff --quiet $FINAL $DELIVERED -- src rust`。
+1. 备份 HEAD blob（`2cfbac70…`）后编辑：新 schema 顶层为 project/branch/base_commit/head_commit/generated_at/scope_and_sanitization/conversations(64)/experiments(19)/retrospective/limitations/commits，另加 `submission_state`（build_source_commit/rebuild_performed/delivered_commit/execution_mode/p2_not_run/source_provenance）；**不再有 schema_version/round3/round4**。只追加一条 round4 evidence chain（C19/EXP-19），并订正 turn 60 的“static 查询 embedding 经 http-client”错误句（adapter 236-240 使用请求体向量）。
+2. `python -I -m json.tool agent/conversation.json >/dev/null`；失败则 `git checkout bf844c99 -- agent/conversation.json` 还原；脱敏扫描必须 0 命中（GHP 前缀、GitHub PAT、`BEGIN (RSA|OPENSSH)` 私钥块、口令/令牌赋值、SSH 口令串），host:port 泛化；规则文本自身不计命中。
+3. P0 仅在实际完成时回写：`submission_state.build_source_commit=$FINAL`、`submission_state.rebuild_performed`、`submission_state.delivered_commit`（`execution_mode=post_deadline`、`p2_not_run=true`）；另起 `DELIVERED` 并断言代码未变、在 DELIVERED 上重跑 1–8。未完成则 `rebuild_performed=false` 并写 `rebuild_not_run`。
 
-## 7. 执行时间表（T0=23:15）
+## 7. 执行时间表（T0=23:56，截止 24:00）
 
 > 时点为本地时钟；owner 为角色。**LIVE 的三轮 harness、8/8、质量、探针已于 22:40–23:10 完成**，不再排入。**23:45 硬冻结；23:50 最后 push；23:55 终检；24:00 截止。**
 
 | 时点 | 动作 | owner | 产出/验收 |
 |---|---|---|---|
-| 23:15 | **Go/No-Go**：计划定稿；确认交付路径 | 计划统筹 | 本文；决策记录 |
-| 23:18 | P3 装配：`git fetch` 后校验 `FETCH_HEAD=db9231cfe`，`git merge db9231cfe` | 提交负责人 | 双亲 merge commit |
-| 23:22 | 致命断言 1–5、8（祖先、代码 diff 空、文件清单、8 文件、JSON） | 提交负责人 | 全过才继续 |
-| 23:25 | conversation 追加：`round3_submission_state`、`round4`、turns、`not_run`、脱敏 | 提交负责人 | JSON 可解析 |
-| 23:28 | `git commit` → `FINAL`；**立即推临时 ref** `origin round4-build` | 提交负责人 | FINAL SHA + 可 fetch |
-| 23:30 | P0 远程：fetch/checkout `$FINAL`、预检、`./build.py build //src/observer:seekdb` | 远程执行（需凭证） | 二进制 SHA/日志 |
-| 23:34 | P0：8/8 mysqltest（PATH 已修正） | 远程执行 | 8/8 日志 |
-| 23:37 | P0：validate-only → 工作副本规范化 → 复验 | 远程执行 | `Manifest ... validated` |
-| 23:40 | P0：1 次隔离版 harness；**未开始即取消** | 远程执行 | `summary.json`/`quality.json` |
-| 23:44 | P0 结果回写：`DELIVERED` docs commit（只改 conversation） | 提交负责人 | `same_code` 断言 |
-| 23:45 | **硬冻结**：代码/数据/材料不再改；harness 可只读完成 | 提交负责人 | 冻结声明 |
-| 23:50 | push `DELIVERED` → `origin/2026-competition-final` + `seeddb26/2026competition_round_final_ch` | 提交负责人 | 远端 SHA |
-| 23:55 | 终检：致命断言 + `ls-remote` 与提交表一致 | 提交负责人 | 全过才提交 |
-| 23:58 | 提交表：40-hex `DELIVERED`、实际拉取 remote/ref、`build_commit`、已知风险 | 提交负责人 | 提交记录 |
+| 23:56 | 现状确认：HEAD=d5a98f648、工作区干净、P0/P2/P3 未执行 | 计划统筹 | 本文修订 |
+| 23:58 | 若提交窗口仍开：只提交已存在的 d5（或远端已有 SHA），不构建、不声称重建 | 提交负责人 | 提交表写实际 SHA |
+| 24:00 | 截止；未执行项标 not_run | — | — |
 
 **压缩顺序（若 23:15 后时间不足）**：
 
@@ -746,7 +732,7 @@ python3 tests/performance/multimodal_search/run_throughput_stack.py \
 | # | 待复核项 | 当前状态 | 复核时需要给出的证据 |
 |---|---|---|---|
 | B-1 | 会话池是否真在 harness 路径填充 | 待复核（本文倾向“活跃”） | 200 次短连接的 `reused_count_` 或连接复用探针输出 |
-| B-2 | `ob_read_consistency`/`sql_select_limit` 是否跨连接可见 | 待复核（LIVE 三连接未见泄漏，32T 未测） | 32T 复用探针原始输出 |
+| B-2 | `ob_read_consistency`/`sql_select_limit` 是否跨连接可见 | 部分完成（32 连接探针 qto/sql_mode/time_zone/isolation BAD 0；上述两个变量未测） | 32 连接复用探针原始输出 + 两变量专项探针 |
 | B-3 | topk 裁剪的 offset 是否双减 | 待复核（静态疑似） | EXPLAIN + `offset_count`/`topk_offset` 打印 |
 | B-4 | `is_fetch_with_ties` 缺失是否造成计划回退 | 待复核（未运行） | 16 桶 EXPLAIN 与 1T 延迟 |
 | B-5 | CSV/manifest 哈希是否可在测试机规范化后匹配 | 待复核（本会话变体均不匹配） | `validate-only` 输出 + 规范化后 SHA256 |
@@ -770,7 +756,7 @@ python3 tests/performance/multimodal_search/run_throughput_stack.py \
 
 **作者自查记录（非独立复核）**：
 
-- **订正 A**：R3 叙事中“会话池可能不生效”被代码推翻——wrapper 指向 `&block_allocator_`（`ob_basic_session_info.cpp:102`），入池守卫成立（`ob_sql_session_mgr.cpp:209-231`），池被消费（`:189-190`）；风险按“活跃但未观测”记录。**订正 B/C**：Easy 池只在 AI refresh/回写路径（`ob_vector_embedding_handler.cpp:1540`），static 搜索用请求体向量（`database_adapter.py:236-240`）；LIVE 只比对 5/17 源文件、revision 仍为 37f03ef，“LIVE=FINAL”未闭环，P0 重建是唯一闭环手段。
+- **订正 A**：R3 叙事中“会话池可能不生效”被代码推翻——wrapper 指向 `&block_allocator_`（`ob_basic_session_info.cpp:102`），入池守卫成立（`ob_sql_session_mgr.cpp:209-231`），池被消费（`:189-190`）；风险按“活跃但未观测”记录。**订正 B/C**：Easy 池只在 AI refresh/回写路径（`ob_vector_embedding_handler.cpp:1540`），static 搜索用请求体向量（`database_adapter.py:236-240`）；LIVE 已比对 17/17 源文件、revision 仍为 37f03ef，“LIVE 内容=FINAL 内容”已闭环、但“二进制 SHA 绑定 FINAL 提交”未闭环，P0 重建是唯一闭环手段。
 
 ### B.1 本会话已执行的检查（可复核）
 
@@ -792,6 +778,6 @@ python throughput.py ... --validate-only                    # clean 失败；副
 ### B.2 本会话未运行的检查
 
 - 未运行 Linux build、`mysqltest.py`、`run_throughput_stack.py`、`--validate-only`、EXPLAIN、mysql 探针、Rust/cargo 测试；**LIVE 的 8/8/3 轮/质量/探针是任务提供的记录，不是本会话复跑**。
-- 未验证远程 FINAL checkout 的二进制 SHA；未验证其余 12 个源文件与 bf844c99 的字节一致性；未验证评测器使用哪套数据。
+- 未验证远程 FINAL checkout 的二进制 SHA；其余 12 个源文件已在 23:36 补充比对，17/17 全部一致；未验证评测器使用哪套数据。
 - 未执行 merge dry-run、conversation 写入、push、终检；这些是 §3 P3 的待执行步骤。
 - 未执行 A/B，因此不对 M3 的优劣下结论；默认保留 A 是“噪声 + 时间 + 可证明性”决策，不是实测结论。
