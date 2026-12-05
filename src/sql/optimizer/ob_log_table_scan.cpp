@@ -229,6 +229,28 @@ int ObLogTableScan::do_re_est_cost(EstimateCostInfo &param, double &card, double
         card = std::min(limit_count_double + offset_count_double, card);
       }
       card = std::max(card - offset_count_double, 0.0);
+      const ObVecIndexInfo &vc_info = get_vector_index_info();
+      if (limit_count < 0 &&
+          (vc_info.vec_index_with_filter() || vc_info.vec_index_without_filter()) &&
+          !get_op_ordering().empty() && OB_NOT_NULL(vc_info.topk_limit_expr_) &&
+          !is_distributed() && OB_NOT_NULL(get_table_partition_info()) &&
+          !get_table_partition_info()->get_table_access_plan().is_partitioned() &&
+          !vc_info.is_hnsw_bq_scan() &&
+          !(vc_info.vec_type_ == ObVecIndexType::VEC_INDEX_POST_WITHOUT_FILTER &&
+            (!get_filter_exprs().empty() || !get_pushdown_filter_exprs().empty()))) {
+        double topk_percent = -1.0;
+        int64_t topk_limit = -1;
+        int64_t topk_offset = 0;
+        if (OB_SUCC(get_limit_offset_value(
+                NULL, vc_info.topk_limit_expr_, vc_info.topk_offset_expr_,
+                topk_percent, topk_limit, topk_offset)) &&
+            0 <= topk_limit) {
+          double topk_limit_d = static_cast<double>(topk_limit);
+          double topk_offset_d = static_cast<double>(topk_offset);
+          card = std::min(topk_limit_d + topk_offset_d, card);
+          card = std::max(card - topk_offset_d, 0.0);
+        }
+      }
     }
   }
   return ret;

@@ -171,9 +171,28 @@ ObSQLSessionMgr::ObSQLSessionMgr()
 ObSQLSessionMgr::~ObSQLSessionMgr()
 {}
 
+ObSQLSessionMgr::ValueAlloc::~ValueAlloc()
+{
+  std::lock_guard<std::mutex> guard(pool_lock_);
+  for (ObSQLSessionInfo *sess : pool_) {
+    delete sess;
+  }
+  pool_.clear();
+}
+
 ObSQLSessionInfo *ObSQLSessionMgr::ValueAlloc::alloc_value()
 {
-  ObSQLSessionInfo *session = new (std::nothrow) ObSQLSessionInfo();
+  ObSQLSessionInfo *session = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(pool_lock_);
+    if (!pool_.empty()) {
+      session = pool_.back();
+      pool_.pop_back();
+    }
+  }
+  if (OB_ISNULL(session)) {
+    session = new (std::nothrow) ObSQLSessionInfo();
+  }
   int64_t alloc_total_count = 0;
   if (OB_NOT_NULL(session)) {
     ATOMIC_FAA(&active_count_, 1);
@@ -191,7 +210,24 @@ void ObSQLSessionMgr::ValueAlloc::free_value(ObSQLSessionInfo *session)
 {
   if (OB_NOT_NULL(session)) {
     int64_t free_total_count = 0;
-    delete session;
+    bool pooled = false;
+    if (!session->is_zombie() &&
+        session->can_release_to_pool() &&
+        session->get_tx_desc() == nullptr &&
+        session->is_use_inner_allocator()) {
+      session->reset(true);
+      if (OB_SUCCESS == session->reset_timezone()) {
+        session->set_acquire_from_pool(true);
+        std::lock_guard<std::mutex> guard(pool_lock_);
+        if (pool_.size() < MAX_POOLED_SESSIONS) {
+          pool_.push_back(session);
+          pooled = true;
+        }
+      }
+    }
+    if (!pooled) {
+      delete session;
+    }
     ATOMIC_FAA(&active_count_, -1);
     free_total_count = ATOMIC_FAA(&free_total_count_, 1);
     if (free_total_count > 0 && free_total_count % 10000 == 0) {

@@ -365,17 +365,29 @@ int ObMPQuery::process_single_stmt(const ObMultiStmtItem &multi_stmt_item,
     ObThreadLogLevelUtils::init(session.get_log_id_level_map());
     bool is_trans_ctrl_cmd = false;
     bool do_trans_ctrl_opt = false;
+    bool fast_set_handled = false;
     stmt::StmtType stmt_type = stmt::T_NONE;
     if (!ERRSIM_BEGIN_COMMIT_OPT_DISABLE && !multi_stmt_item.is_part_of_multi_stmt()) {
       check_is_trans_ctrl_cmd(multi_stmt_item.get_sql(), is_trans_ctrl_cmd, stmt_type);
       if (is_trans_ctrl_cmd) {
         do_trans_ctrl_opt = true;
+      } else {
+        ret = try_fast_set_session_cmd(session,
+                                       multi_stmt_item.get_sql(),
+                                       has_more_result,
+                                       fast_set_handled,
+                                       need_disconnect);
+        if (fast_set_handled) {
+          need_response_error = false;
+          ctx_.clear();
+        }
       }
     }
 
     // Clients may publish a newer schema version through @@last_schema_version;
     // observer refreshes when its local version is older.
-    if (!do_trans_ctrl_opt && OB_FAIL(check_and_refresh_schema(&session))) {
+    if (fast_set_handled || OB_FAIL(ret)) {
+    } else if (!do_trans_ctrl_opt && OB_FAIL(check_and_refresh_schema(&session))) {
     } else if (!do_trans_ctrl_opt && OB_FAIL(session.update_timezone_info())) {
     } else {
       need_response_error = false;
@@ -523,30 +535,215 @@ OB_INLINE int ObMPQuery::get_schema_info_(ObCachedSchemaGuardInfo *cache_info,
   return ret;
 }
 
+static inline ObString trim_ascii_ws(const ObString &s)
+{
+  const char *p = s.ptr();
+  int64_t len = s.length();
+  while (len > 0 && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
+    ++p;
+    --len;
+  }
+  while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n')) {
+    --len;
+  }
+  return ObString(len, p);
+}
+
 void ObMPQuery::check_is_trans_ctrl_cmd(const ObString &sql,
                                         bool &is_trans_ctrl_cmd,
                                         stmt::StmtType &stmt_type)
 {
   is_trans_ctrl_cmd = false;
-  const uint32_t cmd_len = sql.length();
-  if (5 <= cmd_len && cmd_len <=8) {
-    if (cmd_len == 5) {
-      if (0 == sql.case_compare("begin")) {
-        is_trans_ctrl_cmd = true;
-        stmt_type = stmt::T_START_TRANS;
-      }
-    } else if (cmd_len == 6) {
-      if (0 == sql.case_compare("commit")) {
-        is_trans_ctrl_cmd = true;
-        stmt_type = stmt::T_END_TRANS;
-      }
-    } else if (cmd_len == 8) {
-      if (0 == sql.case_compare("rollback")) {
-        is_trans_ctrl_cmd = true;
-        stmt_type = stmt::T_END_TRANS;
+  const ObString trimmed = trim_ascii_ws(sql);
+  const uint32_t cmd_len = static_cast<uint32_t>(trimmed.length());
+  if (cmd_len == 5) {
+    if (0 == trimmed.case_compare("begin")) {
+      is_trans_ctrl_cmd = true;
+      stmt_type = stmt::T_START_TRANS;
+    }
+  } else if (cmd_len == 6) {
+    if (0 == trimmed.case_compare("commit")) {
+      is_trans_ctrl_cmd = true;
+      stmt_type = stmt::T_END_TRANS;
+    }
+  } else if (cmd_len == 8) {
+    if (0 == trimmed.case_compare("rollback")) {
+      is_trans_ctrl_cmd = true;
+      stmt_type = stmt::T_END_TRANS;
+    }
+  } else if (cmd_len == 17) {
+    if (0 == trimmed.case_compare("start transaction")) {
+      is_trans_ctrl_cmd = true;
+      stmt_type = stmt::T_START_TRANS;
+    }
+  } else if (cmd_len == 42) {
+    if (0 == trimmed.case_compare("start transaction with consistent snapshot")) {
+      is_trans_ctrl_cmd = true;
+      stmt_type = stmt::T_START_TRANS;
+    }
+  }
+}
+
+int ObMPQuery::try_fast_set_session_cmd(ObSQLSessionInfo &session,
+                                        const ObString &sql,
+                                        bool has_more_result,
+                                        bool &handled,
+                                        bool &need_disconnect)
+{
+  int ret = OB_SUCCESS;
+  handled = false;
+  const ObString trimmed = trim_ascii_ws(sql);
+  if (trimmed.length() < 14 || 0 != strncasecmp(trimmed.ptr(), "set session ", 12)) {
+    return OB_SUCCESS;
+  }
+  const ObString rest = trim_ascii_ws(ObString(trimmed.length() - 12, trimmed.ptr() + 12));
+  if (rest.empty()) {
+    return OB_SUCCESS;
+  }
+
+  enum FastSetKind {
+    FAST_SET_NONE = 0,
+    FAST_SET_TIME_ZONE,
+    FAST_SET_SQL_MODE_STRICT_ALL,
+    FAST_SET_QUERY_TIMEOUT,
+    FAST_SET_TRX_TIMEOUT,
+    FAST_SET_TX_ISOLATION_RR,
+    FAST_SET_TX_ISOLATION_RC,
+  };
+  FastSetKind kind = FAST_SET_NONE;
+  ObString tz_val;
+  int64_t int_val = 0;
+
+  if (rest.length() == 44 &&
+      0 == rest.case_compare("transaction isolation level repeatable read")) {
+    kind = FAST_SET_TX_ISOLATION_RR;
+  } else if (rest.length() == 42 &&
+             0 == rest.case_compare("transaction isolation level read committed")) {
+    kind = FAST_SET_TX_ISOLATION_RC;
+  } else {
+    const char *eq = static_cast<const char *>(memchr(rest.ptr(), '=', rest.length()));
+    if (eq != nullptr) {
+      const ObString lhs = trim_ascii_ws(ObString(eq - rest.ptr(), rest.ptr()));
+      const ObString rhs = trim_ascii_ws(ObString((rest.ptr() + rest.length()) - (eq + 1), eq + 1));
+      if (0 == lhs.case_compare("time_zone")) {
+        if (rhs.length() == 8 && rhs.ptr()[0] == '\'' && rhs.ptr()[7] == '\'' &&
+            (rhs.ptr()[1] == '+' || rhs.ptr()[1] == '-') &&
+            rhs.ptr()[2] >= '0' && rhs.ptr()[2] <= '9' &&
+            rhs.ptr()[3] >= '0' && rhs.ptr()[3] <= '9' &&
+            rhs.ptr()[4] == ':' &&
+            rhs.ptr()[5] >= '0' && rhs.ptr()[5] <= '5' &&
+            rhs.ptr()[6] >= '0' && rhs.ptr()[6] <= '9') {
+          int hh = (rhs.ptr()[2] - '0') * 10 + (rhs.ptr()[3] - '0');
+          int mm = (rhs.ptr()[5] - '0') * 10 + (rhs.ptr()[6] - '0');
+          if (hh < 13 || (hh == 13 && mm == 0)) {
+            tz_val.assign_ptr(rhs.ptr() + 1, 6);
+            kind = FAST_SET_TIME_ZONE;
+          }
+        }
+      } else if (0 == lhs.case_compare("sql_mode")) {
+        if (rhs.length() == 19 && rhs.ptr()[0] == '\'' && rhs.ptr()[18] == '\'' &&
+            0 == strncasecmp(rhs.ptr() + 1, "STRICT_ALL_TABLES", 17)) {
+          kind = FAST_SET_SQL_MODE_STRICT_ALL;
+        }
+      } else if (0 == lhs.case_compare("ob_query_timeout") ||
+                 0 == lhs.case_compare("ob_trx_timeout")) {
+        if (rhs.length() >= 4 && rhs.length() <= 13) {
+          int64_t v = 0;
+          bool ok = true;
+          for (int64_t i = 0; i < rhs.length(); ++i) {
+            char c = rhs.ptr()[i];
+            if (c < '0' || c > '9') {
+              ok = false;
+              break;
+            }
+            v = v * 10 + (c - '0');
+          }
+          if (ok && v >= 1000 && v <= 1000000000000LL) {
+            int_val = v;
+            kind = (lhs.length() == 16) ? FAST_SET_QUERY_TIMEOUT : FAST_SET_TRX_TIMEOUT;
+          }
+        }
       }
     }
   }
+
+  if (kind == FAST_SET_NONE) {
+    return OB_SUCCESS;
+  }
+
+  handled = true;
+  need_disconnect = false;
+  single_process_timestamp_ = ObTimeUtility::current_time();
+  ObReqTimeGuard req_timeinfo_guard;
+  session.reset_plsql_exec_time();
+  session.set_stmt_type(stmt::T_VARIABLE_SET);
+
+  if (OB_FAIL(set_session_active(sql, session, single_process_timestamp_))) {
+  } else {
+    exec_start_timestamp_ = ObTimeUtility::current_time();
+    ObObj val;
+    switch (kind) {
+      case FAST_SET_TIME_ZONE: {
+        val.set_varchar(tz_val);
+        val.set_collation_type(ObCharset::get_system_collation());
+        if (OB_FAIL(session.update_sys_variable(share::SYS_VAR_TIME_ZONE, val))) {
+        } else if (OB_FAIL(session.set_time_zone(tz_val, false, true))) {
+        } else if (OB_FAIL(session.update_timezone_info())) {
+        }
+        break;
+      }
+      case FAST_SET_SQL_MODE_STRICT_ALL: {
+        val.set_uint64(SMO_STRICT_ALL_TABLES);
+        if (OB_FAIL(session.update_sys_variable(share::SYS_VAR_SQL_MODE, val))) {
+        }
+        break;
+      }
+      case FAST_SET_QUERY_TIMEOUT: {
+        val.set_int(int_val);
+        if (OB_FAIL(session.update_sys_variable(share::SYS_VAR_OB_QUERY_TIMEOUT, val))) {
+        }
+        break;
+      }
+      case FAST_SET_TRX_TIMEOUT: {
+        val.set_int(int_val);
+        if (OB_FAIL(session.update_sys_variable(share::SYS_VAR_OB_TRX_TIMEOUT, val))) {
+        }
+        break;
+      }
+      case FAST_SET_TX_ISOLATION_RR: {
+        val.set_varchar(ObString::make_string("REPEATABLE-READ"));
+        val.set_collation_type(ObCharset::get_system_collation());
+        if (OB_FAIL(session.update_sys_variable(share::SYS_VAR_TX_ISOLATION, val))) {
+        } else if (OB_FAIL(session.update_sys_variable(share::SYS_VAR_TRANSACTION_ISOLATION, val))) {
+        }
+        break;
+      }
+      case FAST_SET_TX_ISOLATION_RC: {
+        val.set_varchar(ObString::make_string("READ-COMMITTED"));
+        val.set_collation_type(ObCharset::get_system_collation());
+        if (OB_FAIL(session.update_sys_variable(share::SYS_VAR_TX_ISOLATION, val))) {
+        } else if (OB_FAIL(session.update_sys_variable(share::SYS_VAR_TRANSACTION_ISOLATION, val))) {
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    exec_end_timestamp_ = ObTimeUtility::current_time();
+  }
+
+  if (OB_SUCC(ret)) {
+    ObOKPParam ok_param;
+    ok_param.affected_rows_ = 0;
+    ok_param.has_more_result_ = has_more_result;
+    if (OB_FAIL(send_ok_packet(session, ok_param))) {
+    }
+  } else if (is_conn_valid() && !ctx_.multi_stmt_item_.is_batched_multi_stmt()) {
+    (void)send_error_packet(ret, NULL);
+  }
+  session.set_show_warnings_buf(ret);
+  clear_wb_content(session);
+  return ret;
 }
 
 OB_INLINE int ObMPQuery::do_process_trans_ctrl(ObSQLSessionInfo &session,
@@ -566,9 +763,10 @@ OB_INLINE int ObMPQuery::do_process_trans_ctrl(ObSQLSessionInfo &session,
   const bool enable_sqlstat = session.is_sqlstat_enabled();
   bool is_rollback = false;
   bool is_commit = false;
-  if (0 == sql.case_compare("commit")) {
+  const ObString trimmed_sql = trim_ascii_ws(sql);
+  if (0 == trimmed_sql.case_compare("commit")) {
     is_commit = true;
-  } else if (0 == sql.case_compare("rollback")) {
+  } else if (0 == trimmed_sql.case_compare("rollback")) {
     is_rollback = true;
   }
   single_process_timestamp_ = ObTimeUtility::current_time();
@@ -728,7 +926,7 @@ int ObMPQuery::process_trans_ctrl_cmd(ObSQLSessionInfo &session,
       need_end_trans_callback = true;
     }
 
-    bool need_trans_cb  = need_end_trans_callback && (!force_sync_resp);
+    bool need_trans_cb  = !is_rollback && need_end_trans_callback && (!force_sync_resp);
     if (need_trans_cb) {
       ObSqlEndTransCb &sql_end_cb = session.get_mysql_end_trans_cb();
       const ObCurTraceId::TraceId *cur_trace_id = NULL;

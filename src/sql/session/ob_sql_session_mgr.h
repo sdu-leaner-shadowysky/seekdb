@@ -17,6 +17,9 @@
 #ifndef _OCEABASE_SQL_SESSION_OB_SQL_SESSION_MGR_H_
 #define _OCEABASE_SQL_SESSION_OB_SQL_SESSION_MGR_H_
 
+#include <mutex>
+#include <vector>
+
 #include "lib/container/ob_concurrent_bitset.h"
 #include "query/ob_i_active_snapshot_service.h"
 #include "query/session/ob_deadlock_session.h"
@@ -143,9 +146,11 @@ private:
     ValueAlloc()
       : active_count_(0),
         alloc_total_count_(0),
-        free_total_count_(0)
+        free_total_count_(0),
+        pool_lock_(),
+        pool_()
     {}
-    ~ValueAlloc() {}
+    ~ValueAlloc();
     ObSQLSessionInfo* alloc_value();
     void free_value(ObSQLSessionInfo *sess);
     int64_t count() const { return ATOMIC_LOAD(&active_count_); }
@@ -162,9 +167,12 @@ private:
       }
     }
   private:
+    static constexpr size_t MAX_POOLED_SESSIONS = 128;
     int64_t active_count_;
     volatile int64_t alloc_total_count_;
     volatile int64_t free_total_count_;
+    std::mutex pool_lock_;
+    std::vector<ObSQLSessionInfo *> pool_;
   };
 
 #ifdef OB_USE_ASAN

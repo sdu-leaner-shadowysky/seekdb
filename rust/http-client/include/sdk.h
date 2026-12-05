@@ -45,6 +45,7 @@ public:
   std::int32_t status(std::uint32_t &status) const noexcept;
   Collector &collector() noexcept;
   std::int32_t detach() noexcept;
+  void reset_handle() noexcept;
   std::int32_t trust_pem_file(rust::Str path) noexcept;
   bool valid() const noexcept { return handle_ != nullptr; }
 

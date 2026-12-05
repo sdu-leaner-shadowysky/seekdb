@@ -1562,6 +1562,26 @@ int ObOptEstCostModel::range_scan_cpu_cost(const ObCostTableScanInfo &est_cost_i
       // Full table scan
       qual_cost += cost_quals(row_count, est_cost_info.postfix_filters_);
       qual_cost += cost_quals(row_count, est_cost_info.table_filters_);
+      // Calibrate functional MATCH() cost using actual non-MATCH filter selectivity
+      // rather than blind 10^-i decay, so non-selective queries (e.g. fts/all) prefer
+      // TEXT RETRIEVAL SCAN while highly selective queries (0.01pct..1pct) keep range scan.
+      const double combined_sel =
+          est_cost_info.table_filter_sel_ * est_cost_info.postfix_filter_sel_;
+      const double prior_sel = std::max(0.005, std::min(1.0, combined_sel / 0.5));
+      const double match_unit_cost =
+          cost_params_.get_functional_lookup_per_row_cost(sys_stat_);
+      auto adjust_match_quals = [&](const ObIArray<ObRawExpr *> &quals) {
+        double factor = 1.0;
+        for (int64_t i = 0; i < quals.count(); ++i) {
+          const ObRawExpr *q = quals.at(i);
+          if (OB_NOT_NULL(q) && q->has_flag(CNT_MATCH_EXPR) && prior_sel > factor) {
+            qual_cost += row_count * (prior_sel - factor) * match_unit_cost;
+          }
+          factor /= 10.0;
+        }
+      };
+      adjust_match_quals(est_cost_info.postfix_filters_);
+      adjust_match_quals(est_cost_info.table_filters_);
     } else if (is_scan_index) {
       // Index scan
       qual_cost += cost_quals(row_count, est_cost_info.postfix_filters_);

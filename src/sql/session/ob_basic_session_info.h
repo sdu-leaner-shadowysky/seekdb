@@ -1098,6 +1098,8 @@ public:
   void set_acquire_from_pool(bool acquire_from_pool) { acquire_from_pool_ = acquire_from_pool; }
   bool can_release_to_pool() const { return release_to_pool_; }
   void set_release_from_pool(bool release_to_pool) { release_to_pool_ = release_to_pool; }
+  int64_t get_cached_sys_var_schema_version() const { return cached_sys_var_schema_version_; }
+  int reuse_cached_sys_vars();
   bool is_server_stopping() { return ATOMIC_LOAD(&server_stopping_) > 0; }
   void set_server_stopping() { ATOMIC_STORE(&server_stopping_, 1); }
   bool is_use_inner_allocator() const;
@@ -1699,6 +1701,8 @@ private:
   int64_t global_vars_version_; // version of the loaded global system variables
   int64_t last_ddl_schema_version_; // internal Read-After-DDL schema fence
   int64_t sys_var_base_version_;
+  int64_t cached_sys_var_schema_version_;
+  common::ObSEArray<share::ObSysVarClassType, 16> cached_base_diff_sys_var_ids_;
   /*******************************************
    * transaction ctrl relative for session
    *******************************************/

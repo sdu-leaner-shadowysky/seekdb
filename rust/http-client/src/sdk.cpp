@@ -40,6 +40,16 @@ Easy::~Easy()
   curl_slist_free_all(headers_);
 }
 
+void Easy::reset_handle() noexcept
+{
+  detach();
+  curl_slist_free_all(headers_);
+  headers_ = nullptr;
+  if (handle_ != nullptr) {
+    curl_easy_reset(handle_);
+  }
+}
+
 std::unique_ptr<Easy> new_easy(rust::Box<Collector> collector) noexcept
 {
   std::unique_ptr<Easy> easy(new (std::nothrow) Easy(std::move(collector)));

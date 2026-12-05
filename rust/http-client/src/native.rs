@@ -12,12 +12,59 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use cxx::UniquePtr;
 
 use crate::bridge::ffi;
 use crate::{BatchProgress, ErrorKind, HttpError, Protocols, RequestOptions, Response};
+
+const MAX_POOLED_EASY: usize = 64;
+
+struct PooledEasy(UniquePtr<ffi::Easy>);
+
+// An idle, detached libcurl easy handle is safe to transfer across threads
+// under exclusive Mutex ownership.
+unsafe impl Send for PooledEasy {}
+
+fn easy_pool() -> &'static Mutex<Vec<PooledEasy>> {
+    static POOL: OnceLock<Mutex<Vec<PooledEasy>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn acquire_easy(discard: bool) -> Result<UniquePtr<ffi::Easy>, HttpError> {
+    if let Ok(mut guard) = easy_pool().lock() {
+        if let Some(mut pooled) = guard.pop() {
+            pooled.0.pin_mut().reset_handle();
+            let collector = pooled.0.pin_mut().collector();
+            collector.body.clear();
+            collector.discard = discard;
+            return Ok(pooled.0);
+        }
+    }
+    let easy = ffi::new_easy(Box::new(Collector {
+        body: Vec::new(),
+        discard,
+    }));
+    if easy.is_null() {
+        Err(HttpError::new(
+            ErrorKind::Transport,
+            0,
+            "cannot allocate libcurl easy handle",
+        ))
+    } else {
+        Ok(easy)
+    }
+}
+
+fn release_easy(easy: UniquePtr<ffi::Easy>) {
+    if let Ok(mut guard) = easy_pool().lock() {
+        if guard.len() < MAX_POOLED_EASY {
+            guard.push(PooledEasy(easy));
+        }
+    }
+}
 
 pub(crate) struct Collector {
     body: Vec<u8>,
@@ -53,8 +100,11 @@ impl Client {
 
     pub fn post(&self, body: &[u8]) -> Result<Response, HttpError> {
         let mut easy = self.build_easy(body)?;
-        check_easy(easy.pin_mut().perform())?;
-        response(&mut easy)
+        let res = check_easy(easy.pin_mut().perform()).and_then(|()| response(&mut easy));
+        if res.is_ok() {
+            release_easy(easy);
+        }
+        res
     }
 
     pub fn batch(&self) -> Batch {
@@ -89,17 +139,7 @@ impl Client {
             validate_text(header, "HTTP header")?;
         }
         check_easy(ffi::initialize())?;
-        let mut easy = ffi::new_easy(Box::new(Collector {
-            body: Vec::new(),
-            discard: self.options.discard_body,
-        }));
-        if easy.is_null() {
-            return Err(HttpError::new(
-                ErrorKind::Transport,
-                0,
-                "cannot allocate libcurl easy handle",
-            ));
-        }
+        let mut easy = acquire_easy(self.options.discard_body)?;
         let options = ffi::SdkOptions {
             timeout_ms: millis(self.options.timeout)?,
             connect_timeout_ms: millis(self.options.connect_timeout)?,

@@ -73,6 +73,8 @@ ObBasicSessionInfo::ObBasicSessionInfo()
       global_vars_version_(0),
       last_ddl_schema_version_(0),
       sys_var_base_version_(OB_INVALID_VERSION),
+      cached_sys_var_schema_version_(OB_INVALID_VERSION),
+      cached_base_diff_sys_var_ids_(),
       tx_desc_(NULL),
       tx_result_(),
       reserved_read_snapshot_version_(),
@@ -429,6 +431,8 @@ void ObBasicSessionInfo::reset(bool skip_sys_var)
   if (!skip_sys_var) {
     sys_vars_cache_.reset();
     sys_var_base_version_ = OB_INVALID_VERSION;
+    cached_sys_var_schema_version_ = OB_INVALID_VERSION;
+    cached_base_diff_sys_var_ids_.reset();
   } else {
     sys_vars_cache_.clean_inc();
     sys_var_base_version_ = CACHED_SYS_VAR_VERSION;
@@ -3710,6 +3714,8 @@ int ObBasicSessionInfo::load_all_sys_vars(ObSchemaGetterGuard &schema_guard)
 int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_schema, bool sys_var_created)
 {
   int ret = OB_SUCCESS;
+  cached_sys_var_schema_version_ = OB_INVALID_VERSION;
+  cached_base_diff_sys_var_ids_.reset();
   OZ (clean_all_sys_vars());
   if (!sys_var_created) {
     OZ (sys_var_fac_.create_all_sys_vars());
@@ -3730,13 +3736,33 @@ int ObBasicSessionInfo::load_all_sys_vars(const ObSysVariableSchema &sys_var_sch
       }
       if (ObSysVariables::get_base_value(i) != sys_vars_[i]->get_value()) {
         OZ (sys_var_inc_info_.add_sys_var_id(sys_var_id));
+        OZ (cached_base_diff_sys_var_ids_.push_back(sys_var_id));
         LOG_DEBUG("schema and def not identical", K(sys_var_id), "val", sys_vars_[i]->get_value(),
                   "def", ObSysVariables::get_base_value(i));
       }
     }
   }
   release_to_pool_ = OB_SUCC(ret);
+  if (OB_SUCC(ret)) {
+    cached_sys_var_schema_version_ = sys_var_schema.get_schema_version();
+  }
   if (!is_deserialized_) {
+    OZ (gen_sys_var_in_pc_str());
+    OZ (gen_configs_in_pc_str());
+    set_enable_mysql_compatible_dates(
+      static_cast<ObSQLSessionInfo *>(this)->get_enable_mysql_compatible_dates_from_config());
+  }
+  return ret;
+}
+
+int ObBasicSessionInfo::reuse_cached_sys_vars()
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < cached_base_diff_sys_var_ids_.count(); ++i) {
+    OZ (sys_var_inc_info_.add_sys_var_id(cached_base_diff_sys_var_ids_.at(i)));
+  }
+  release_to_pool_ = OB_SUCC(ret);
+  if (OB_SUCC(ret) && !is_deserialized_) {
     OZ (gen_sys_var_in_pc_str());
     OZ (gen_configs_in_pc_str());
     set_enable_mysql_compatible_dates(

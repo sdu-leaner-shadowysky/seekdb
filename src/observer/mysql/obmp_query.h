@@ -98,6 +98,11 @@ private:
   void check_is_trans_ctrl_cmd(const ObString &sql,
                                bool &is_trans_ctrl_cmd,
                                stmt::StmtType &stmt_type);
+  int try_fast_set_session_cmd(sql::ObSQLSessionInfo &session,
+                               const common::ObString &sql,
+                               bool has_more_result,
+                               bool &handled,
+                               bool &need_disconnect);
 
   void update_audit_info(const ObWaitEventStat &total_wait_desc,
                          ObAuditRecordData &record);

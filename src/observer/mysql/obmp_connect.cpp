@@ -351,7 +351,13 @@ int ObMPConnect::load_privilege_info(ObSQLSessionInfo &session)
     } else if (OB_ISNULL(sys_variable_schema)) {
       ret = OB_ERR_UNEXPECTED;
     } else if (OB_FAIL(session.init_runtime(OB_SERVER_RUNTIME_NAME))) {
+    } else if (session.is_acquire_from_pool() &&
+               session.get_cached_sys_var_schema_version() == sys_variable_schema->get_schema_version()) {
+      if (OB_FAIL(session.reuse_cached_sys_vars())) {
+      }
     } else if (OB_FAIL(session.load_all_sys_vars(*sys_variable_schema, false))) {
+    }
+    if (OB_FAIL(ret)) {
     } else if (OB_FAIL(session.update_sys_variable(
                    SYS_VAR_AUTOCOMMIT, conn->autocommit_snapshot_))) {
     } else {

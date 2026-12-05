@@ -65,6 +65,7 @@ pub(crate) mod ffi {
         fn status(self: &Easy, status: &mut u32) -> i32;
         fn collector(self: Pin<&mut Easy>) -> &mut Collector;
         fn detach(self: Pin<&mut Easy>) -> i32;
+        fn reset_handle(self: Pin<&mut Easy>);
         #[allow(dead_code)]
         fn trust_pem_file(self: Pin<&mut Easy>, path: &str) -> i32;
 

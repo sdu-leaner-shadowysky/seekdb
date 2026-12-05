@@ -33,7 +33,7 @@ class ObAiModelEndpointInfo
 {
   friend class ObAiServiceProxy;
 public:
-  static constexpr int64_t DEFAULT_MAX_CONCURRENCY = 8;
+  static constexpr int64_t DEFAULT_MAX_CONCURRENCY = 32;
   static constexpr int64_t MAX_MAX_CONCURRENCY = 1024;
 
   ObAiModelEndpointInfo() { reset(); }

@@ -12733,6 +12733,22 @@ int ObLogPlan::try_push_topn_into_vector_index_scan(ObLogicalOperator *&top,
           && table_scan->get_pushdown_filter_exprs().count() == 0) {
         vc_info.selectivity_ = 1;
       }
+      if (OB_SUCC(ret) && !need_further_sort && !is_fetch_with_ties &&
+          OB_NOT_NULL(vc_info.topk_limit_expr_)) {
+        double topk_percent = -1.0;
+        int64_t topk_limit = -1;
+        int64_t topk_offset = 0;
+        if (OB_SUCC(table_scan->get_limit_offset_value(
+                NULL, vc_info.topk_limit_expr_, vc_info.topk_offset_expr_,
+                topk_percent, topk_limit, topk_offset)) &&
+            0 <= topk_limit) {
+          double topk_limit_d = static_cast<double>(topk_limit);
+          double topk_offset_d = static_cast<double>(topk_offset);
+          double clamped_card = std::min(table_scan->get_card(), topk_limit_d + topk_offset_d);
+          clamped_card = std::max(clamped_card - topk_offset_d, 0.0);
+          table_scan->set_card(clamped_card);
+        }
+      }
     }
   }
   return ret;

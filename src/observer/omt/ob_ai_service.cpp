@@ -900,24 +900,46 @@ int writeback_ai_task_group(observer::ObInnerSQLConnection &conn,
     } else if (OB_SUCC(ret) && !current.empty()
                && OB_FAIL(update_ai_results(conn, database_schema, base_schema, rowkey_predicate, current))) {
     }
-    int64_t published_idx = 0;
-    for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
-      const ObAIWorkerTaskResult &task = tasks.at(i);
-      const bool published = published_idx < current.count() && current.at(published_idx) == &task;
+    if (OB_SUCC(ret) && !tasks.empty() && current.count() == tasks.count()) {
       int64_t deleted = 0;
       ObSqlString cleanup;
       if (OB_FAIL(cleanup.append("DELETE FROM "))) {
       } else if (OB_FAIL(append_ai_task_table(cleanup))) {
       } else if (OB_FAIL(cleanup.append(" WHERE "))) {
       } else if (OB_FAIL(append_ai_task_group_predicate(cleanup, table_id, request_hex))) {
-      } else if (OB_FAIL(cleanup.append_fmt(" AND column_id = %lu AND lease_token = X'%s'",
-                                            task.column_id_, lease_hex))) {
-      } else if (OB_FAIL(conn.execute_write(cleanup.string(), deleted))) {
-        LOG_WARN("failed to remove leased AI task", K(ret), K(task.column_id_));
-      } else if (published) {
-        ++published_idx;
-        if (deleted != 1) {
+      } else if (OB_FAIL(cleanup.append_fmt(" AND lease_token = X'%s' AND column_id IN (", lease_hex))) {
+      } else {
+        for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
+          if (OB_FAIL(cleanup.append_fmt(i == 0 ? "%lu" : ", %lu", tasks.at(i).column_id_))) {
+          }
+        }
+        if (OB_SUCC(ret) && OB_FAIL(cleanup.append(")"))) {
+        } else if (OB_SUCC(ret) && OB_FAIL(conn.execute_write(cleanup.string(), deleted))) {
+          LOG_WARN("failed to remove leased AI task group", K(ret), K(table_id));
+        } else if (OB_SUCC(ret) && deleted != tasks.count()) {
           ret = OB_EAGAIN;
+        }
+      }
+    } else {
+      int64_t published_idx = 0;
+      for (int64_t i = 0; OB_SUCC(ret) && i < tasks.count(); ++i) {
+        const ObAIWorkerTaskResult &task = tasks.at(i);
+        const bool published = published_idx < current.count() && current.at(published_idx) == &task;
+        int64_t deleted = 0;
+        ObSqlString cleanup;
+        if (OB_FAIL(cleanup.append("DELETE FROM "))) {
+        } else if (OB_FAIL(append_ai_task_table(cleanup))) {
+        } else if (OB_FAIL(cleanup.append(" WHERE "))) {
+        } else if (OB_FAIL(append_ai_task_group_predicate(cleanup, table_id, request_hex))) {
+        } else if (OB_FAIL(cleanup.append_fmt(" AND column_id = %lu AND lease_token = X'%s'",
+                                              task.column_id_, lease_hex))) {
+        } else if (OB_FAIL(conn.execute_write(cleanup.string(), deleted))) {
+          LOG_WARN("failed to remove leased AI task", K(ret), K(task.column_id_));
+        } else if (published) {
+          ++published_idx;
+          if (deleted != 1) {
+            ret = OB_EAGAIN;
+          }
         }
       }
     }
@@ -960,29 +982,49 @@ int process_one_ai_task(observer::ObInnerSQLConnection &conn,
     conn.set_user_timeout(0);
   }
 
-  if (OB_SUCC(ret) && found
-      && OB_FAIL(GCTX.schema_service_->get_runtime_schema_guard_with_version_in_inner_table(schema_guard))) {
-    LOG_WARN("failed to get schema for AI task candidate", K(ret));
-  } else if (OB_SUCC(ret) && found
-      && OB_FAIL(schema_guard.get_table_schema(table_id, base_schema))) {
-    LOG_WARN("failed to load AI task base table", K(ret), K(table_id));
-  } else if (OB_SUCC(ret) && found && OB_ISNULL(base_schema)) {
-    stale = true;
-  } else if (OB_SUCC(ret) && found
-             && (!base_schema->is_user_table()
-                 || base_schema->is_index_table()
-                 || base_schema->get_ai_column_schema_count() <= 0)) {
-    stale = true;
-  } else if (OB_SUCC(ret) && found
-             && OB_FAIL(schema_guard.get_database_schema(
-                    base_schema->get_database_id(), database_schema))) {
-    LOG_WARN("failed to load AI task database", K(ret), K(table_id));
-  } else if (OB_SUCC(ret) && found && OB_ISNULL(database_schema)) {
-    stale = true;
-  } else if (OB_SUCC(ret) && found
-             && OB_FAIL(conn.get_session().set_default_database(
-                    database_schema->get_database_name_str()))) {
-    LOG_WARN("failed to set AI worker database", K(ret), K(table_id));
+  bool used_inner_table_schema = false;
+  auto load_and_validate_schema = [&](bool force_inner_table) -> int {
+    int lret = OB_SUCCESS;
+    base_schema = NULL;
+    database_schema = NULL;
+    stale = false;
+    if (force_inner_table) {
+      used_inner_table_schema = true;
+      lret = GCTX.schema_service_->get_runtime_schema_guard_with_version_in_inner_table(schema_guard);
+    } else {
+      lret = GCTX.schema_service_->get_runtime_schema_guard(schema_guard);
+    }
+    if (OB_FAIL(lret)) {
+      LOG_WARN("failed to get schema for AI task candidate", K(lret), K(force_inner_table));
+    } else if (OB_FAIL(schema_guard.get_table_schema(table_id, base_schema))) {
+      LOG_WARN("failed to load AI task base table", K(lret), K(table_id));
+    } else if (OB_ISNULL(base_schema)) {
+      stale = true;
+    } else if (!base_schema->is_user_table()
+               || base_schema->is_index_table()
+               || base_schema->get_ai_column_schema_count() <= 0) {
+      stale = true;
+    } else if (OB_FAIL(schema_guard.get_database_schema(
+                   base_schema->get_database_id(), database_schema))) {
+      LOG_WARN("failed to load AI task database", K(lret), K(table_id));
+    } else if (OB_ISNULL(database_schema)) {
+      stale = true;
+    }
+    return lret;
+  };
+
+  if (OB_SUCC(ret) && found) {
+    if (OB_FAIL(load_and_validate_schema(false))) {
+    } else if (stale && !used_inner_table_schema) {
+      // Mandatory invariant: never mark tasks stale from a potentially lagging runtime schema guard.
+      if (OB_FAIL(load_and_validate_schema(true))) {
+      }
+    }
+    if (OB_SUCC(ret) && !stale
+        && OB_FAIL(conn.get_session().set_default_database(
+               database_schema->get_database_name_str()))) {
+      LOG_WARN("failed to set AI worker database", K(ret), K(table_id));
+    }
   }
 
   if (OB_SUCC(ret) && found
@@ -1001,6 +1043,18 @@ int process_one_ai_task(observer::ObInnerSQLConnection &conn,
             conn, *base_schema, table_id, request_hex, lease_hex,
             tasks, stale))) {
       LOG_WARN("failed to fetch claimed AI task group", K(ret));
+    } else if (stale && !used_inner_table_schema) {
+      // Re-validate with inner-table schema before treating spec/column mismatch as stale.
+      tasks.reset();
+      if (OB_FAIL(load_and_validate_schema(true))) {
+      } else if (!stale && OB_FAIL(conn.get_session().set_default_database(
+                     database_schema->get_database_name_str()))) {
+        LOG_WARN("failed to set AI worker database after refresh", K(ret), K(table_id));
+      } else if (!stale && OB_FAIL(fetch_claimed_ai_tasks(
+                     conn, *base_schema, table_id, request_hex, lease_hex,
+                     tasks, stale))) {
+        LOG_WARN("failed to re-fetch claimed AI task group", K(ret));
+      }
     }
   } else if (OB_SUCC(ret) && claimed) {
     did_work = true;
