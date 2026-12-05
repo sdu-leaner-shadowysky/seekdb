@@ -586,9 +586,17 @@ int json_node_to_value(const ObIJsonBase &node, ParsedValue &value)
       break;
     }
     case ObJsonNodeType::J_ARRAY:
-    case ObJsonNodeType::J_OBJECT:
-      ret = OB_NOT_SUPPORTED;
+    case ObJsonNodeType::J_OBJECT: {
+      ObArenaAllocator json_alloc("FileJsonNested");
+      ObJsonBuffer j_buf(&json_alloc);
+      if (OB_FAIL(node.print(j_buf, 0))) {
+        LOG_WARN("failed to print nested json value", K(ret));
+      } else {
+        value.type_ = ObFileColumnType::VARCHAR;
+        value.text_.assign(j_buf.ptr(), j_buf.length());
+      }
       break;
+    }
     default:
       ret = OB_NOT_SUPPORTED;
       break;

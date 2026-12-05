@@ -301,6 +301,20 @@ int ObSelectResolver::do_resolve_set_query_in_recursive_cte(const ParseNode &par
     has_top_limit_ = false;
     select_stmt->set_has_top_limit(NULL != parse_tree.children_[PARSE_SELECT_LIMIT]);
   }
+  if (OB_SUCC(ret) && OB_NOT_NULL(select_stmt->get_select_into())
+      && select_stmt->get_select_into()->is_copy_
+      && select_stmt->get_select_into()->copy_header_names_.empty()) {
+    ObSelectIntoItem *into_item = select_stmt->get_select_into();
+    for (int64_t i = 0; OB_SUCC(ret) && i < select_stmt->get_select_item_size(); ++i) {
+      const SelectItem &select_item = select_stmt->get_select_item(i);
+      ObString header_name;
+      if (OB_FAIL(ob_write_string(*allocator_, select_item.alias_name_, header_name))) {
+        LOG_WARN("failed to copy COPY set-query header name", K(ret), K(i));
+      } else if (OB_FAIL(into_item->copy_header_names_.push_back(header_name))) {
+        LOG_WARN("failed to append COPY set-query header name", K(ret), K(i));
+      }
+    }
+  }
   return ret;
 }
 
@@ -374,6 +388,20 @@ int ObSelectResolver::do_resolve_set_query_in_normal(const ParseNode &parse_tree
     } else {
       // first branch is_calc_found_rows then this is is_calc_found_rows
       select_stmt->set_calc_found_rows(select_stmt->get_set_query(0)->is_calc_found_rows());
+      if (OB_NOT_NULL(select_stmt->get_select_into())
+          && select_stmt->get_select_into()->is_copy_
+          && select_stmt->get_select_into()->copy_header_names_.empty()) {
+        ObSelectIntoItem *into_item = select_stmt->get_select_into();
+        for (int64_t i = 0; OB_SUCC(ret) && i < select_stmt->get_select_item_size(); ++i) {
+          const SelectItem &select_item = select_stmt->get_select_item(i);
+          ObString header_name;
+          if (OB_FAIL(ob_write_string(*allocator_, select_item.alias_name_, header_name))) {
+            LOG_WARN("failed to copy COPY set-query header name", K(ret), K(i));
+          } else if (OB_FAIL(into_item->copy_header_names_.push_back(header_name))) {
+            LOG_WARN("failed to append COPY set-query header name", K(ret), K(i));
+          }
+        }
+      }
     }
   }
 
@@ -4612,6 +4640,20 @@ int ObSelectResolver::try_resolve_values_table_from_union(const ParseNode &parse
       }
       select_stmt->assign_set_all();
       select_stmt->assign_set_op(ObSelectStmt::NONE);
+    }
+    if (OB_SUCC(ret) && OB_NOT_NULL(select_stmt->get_select_into())
+        && select_stmt->get_select_into()->is_copy_
+        && select_stmt->get_select_into()->copy_header_names_.empty()) {
+      ObSelectIntoItem *into_item = select_stmt->get_select_into();
+      for (int64_t i = 0; OB_SUCC(ret) && i < select_stmt->get_select_item_size(); ++i) {
+        const SelectItem &select_item = select_stmt->get_select_item(i);
+        ObString header_name;
+        if (OB_FAIL(ob_write_string(*allocator_, select_item.alias_name_, header_name))) {
+          LOG_WARN("failed to copy COPY values-table header name", K(ret), K(i));
+        } else if (OB_FAIL(into_item->copy_header_names_.push_back(header_name))) {
+          LOG_WARN("failed to append COPY values-table header name", K(ret), K(i));
+        }
+      }
     }
     if (OB_SUCC(ret)) {
       resolve_happened = true;
