@@ -12762,7 +12762,21 @@ int ObLogPlan::try_push_topn_into_text_retrieval_scan(ObLogicalOperator *&top,
     // do nothing
   } else if (table_scan->get_filter_exprs().count() != 0 ||
              table_scan->get_pushdown_filter_exprs().count() != 0) {
-    // do nothing, topn pushdown requires that only match filter exists on the base table.
+    // When base-table filters exist, we cannot truncate the inverted index
+    // before filtering, but for DESC relevance Top-N queries with index-back
+    // we can sort (doc_id, score) in DAS before index-back and early-stop in
+    // ObTableScanOp once K passing rows are strictly above the remaining scores.
+    if (!is_fetch_with_ties &&
+        OB_NOT_NULL(topn_expr) &&
+        table_scan->get_index_back() &&
+        sort_keys.count() >= 1 &&
+        OB_NOT_NULL(sort_keys.at(0).expr_) &&
+        sort_keys.at(0).expr_ == table_scan->get_text_retrieval_info().match_expr_ &&
+        is_descending_direction(sort_keys.at(0).order_type_)) {
+      table_scan->get_text_retrieval_info().sort_key_.expr_ = sort_keys.at(0).expr_;
+      table_scan->get_text_retrieval_info().sort_key_.order_type_ = sort_keys.at(0).order_type_;
+      table_scan->get_text_retrieval_info().filtered_topk_limit_expr_ = topn_expr;
+    }
   } else if (sort_keys.count() >= 1 && OB_NOT_NULL(sort_keys.at(0).expr_) &&
              sort_keys.at(0).expr_ == table_scan->get_text_retrieval_info().match_expr_) {
     // only accept match expr as prefix sort key.

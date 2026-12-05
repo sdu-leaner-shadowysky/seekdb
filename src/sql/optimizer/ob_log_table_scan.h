@@ -46,6 +46,7 @@ struct ObTextRetrievalInfo
     sort_key_(),
     topk_limit_expr_(NULL),
     topk_offset_expr_(NULL),
+    filtered_topk_limit_expr_(NULL),
     with_ties_(false),
     need_calc_relevance_(true),
     inv_idx_tid_(OB_INVALID_ID),
@@ -76,6 +77,7 @@ struct ObTextRetrievalInfo
   OrderItem sort_key_;  // for pushdown topk, only support match expr as sort expr
   ObRawExpr *topk_limit_expr_;
   ObRawExpr *topk_offset_expr_;
+  ObRawExpr *filtered_topk_limit_expr_;
   bool with_ties_;
   bool need_calc_relevance_;  // match expr just for retireval (accurate score is not required)
   uint64_t inv_idx_tid_;  // chosen aux inverted index table id (word-doc)

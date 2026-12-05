@@ -3579,6 +3579,15 @@ int ObStaticEngineCG::generate_normal_tsc(ObLogTableScan &op, ObTableScanSpec &s
     }
   }
 
+  if (OB_SUCC(ret) && op.is_text_retrieval_scan()
+      && OB_NOT_NULL(op.get_text_retrieval_info().filtered_topk_limit_expr_)
+      && OB_NOT_NULL(op.get_text_retrieval_info().match_expr_)) {
+    OZ(generate_rt_expr(*op.get_text_retrieval_info().filtered_topk_limit_expr_,
+                        spec.filtered_tr_topk_limit_));
+    OZ(generate_rt_expr(*op.get_text_retrieval_info().match_expr_,
+                        spec.filtered_tr_score_));
+  }
+
   if (OB_SUCC(ret)) {
     if (OB_FAIL(tsc_cg_service_.generate_tsc_ctdef(op, spec.tsc_ctdef_))) {
     }

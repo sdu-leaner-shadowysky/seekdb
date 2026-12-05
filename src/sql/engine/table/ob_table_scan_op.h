@@ -19,6 +19,8 @@
 
 #include "data_plane/access/ob_tablet_scan.h"
 #include "sql/engine/ob_operator.h"
+#include <queue>
+#include <vector>
 #include "sql/engine/ob_operator_reg.h"
 #include "sql/optimizer/ob_join_order.h"
 #include "sql/engine/expr/ob_sql_expression.h"
@@ -342,6 +344,8 @@ public:
   common::ObTableID ref_table_id_; //main table ref table id
   ObExpr *limit_;
   ObExpr *offset_;
+  ObExpr *filtered_tr_topk_limit_;
+  ObExpr *filtered_tr_score_;
   int64_t frozen_version_; // from hint
 
   //
@@ -754,7 +758,18 @@ protected:
 
   ObTSCMonitorInfo tsc_monitor_info_;
   bool need_check_outrow_lob_;
+  int64_t filtered_tr_topk_limit_;
+  bool filtered_tr_topk_done_;
+  std::priority_queue<double, std::vector<double>, std::greater<double>> filtered_tr_topk_scores_;
 private:
+  void reset_filtered_tr_topk()
+  {
+    filtered_tr_topk_limit_ = -1;
+    filtered_tr_topk_done_ = false;
+    while (!filtered_tr_topk_scores_.empty()) {
+      filtered_tr_topk_scores_.pop();
+    }
+  }
   ObRandScanProcessor rand_scan_processor_;
  };
 

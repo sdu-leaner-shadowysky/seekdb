@@ -444,6 +444,8 @@ ObTableScanSpec::ObTableScanSpec(ObIAllocator &alloc, const ObPhyOperatorType ty
     ref_table_id_(OB_INVALID_ID),
     limit_(NULL),
     offset_(NULL),
+    filtered_tr_topk_limit_(NULL),
+    filtered_tr_score_(NULL),
     frozen_version_(-1),
     part_level_(ObPartitionLevel::PARTITION_LEVEL_MAX),
     part_type_(ObPartitionFuncType::PARTITION_FUNC_TYPE_MAX),
@@ -482,6 +484,8 @@ OB_SERIALIZE_MEMBER((ObTableScanSpec, ObOpSpec),
                     flags_,
                     limit_,
                     offset_,
+                    filtered_tr_topk_limit_,
+                    filtered_tr_score_,
                     frozen_version_,
                     part_level_,
                     part_type_,
@@ -687,6 +691,9 @@ ObTableScanOp::ObTableScanOp(ObExecContext &exec_ctx, const ObOpSpec &spec, ObOp
     group_id_(0),
     tsc_monitor_info_(),
     need_check_outrow_lob_(false),
+    filtered_tr_topk_limit_(-1),
+    filtered_tr_topk_done_(false),
+    filtered_tr_topk_scores_(),
     rand_scan_processor_()
 {
 }
@@ -1517,6 +1524,7 @@ int ObTableScanOp::inner_close()
     fts_index_.reuse();
     iter_end_ = false;
     need_init_before_get_row_ = true;
+    reset_filtered_tr_topk();
     rand_scan_processor_.reset();
   }
   return ret;
@@ -1662,6 +1670,7 @@ int ObTableScanOp::inner_rescan_for_tsc()
   input_row_cnt_ = 0;
   output_row_cnt_ = 0;
   iter_end_ = false;
+  reset_filtered_tr_topk();
   MY_INPUT.key_ranges_.reuse();
   MY_INPUT.mbr_filters_.reuse();
   bool need_real_rescan = false;
@@ -2064,6 +2073,22 @@ int ObTableScanOp::get_next_batch_with_das(int64_t &count, int64_t capacity)
       batch_size = limit_param_.limit_ - output_row_cnt_;
     }
   }
+  const bool has_filtered_tr_topk =
+      OB_NOT_NULL(MY_SPEC.filtered_tr_topk_limit_)
+      && OB_NOT_NULL(MY_SPEC.filtered_tr_score_);
+  if (OB_SUCC(ret) && has_filtered_tr_topk) {
+    if (filtered_tr_topk_done_) {
+      ret = OB_ITER_END;
+    } else if (filtered_tr_topk_limit_ < 0) {
+      ObDatum *lim_datum = nullptr;
+      if (OB_FAIL(MY_SPEC.filtered_tr_topk_limit_->eval(eval_ctx_, lim_datum))) {
+      } else if (OB_NOT_NULL(lim_datum) && !lim_datum->is_null()) {
+        filtered_tr_topk_limit_ = lim_datum->get_int();
+      } else {
+        filtered_tr_topk_limit_ = 0;
+      }
+    }
+  }
   bool got_batch = false;
   while (OB_SUCC(ret) && !got_batch) {
     clear_evaluated_flag();
@@ -2082,6 +2107,55 @@ int ObTableScanOp::get_next_batch_with_das(int64_t &count, int64_t capacity)
     }
     if (OB_FAIL(ret)) {
       if (OB_ITER_END != ret) {
+      }
+    } else if (has_filtered_tr_topk && filtered_tr_topk_limit_ > 0 && count > 0) {
+      bool all_filtered = false;
+      if (!MY_SPEC.filters_.empty()) {
+        if (OB_FAIL(filter_rows(MY_SPEC.filters_,
+                                *brs_.skip_,
+                                count,
+                                all_filtered,
+                                brs_.all_rows_active_))) {
+        }
+      }
+      if (OB_SUCC(ret) && !all_filtered) {
+        if (OB_FAIL(MY_SPEC.filtered_tr_score_->eval_batch(eval_ctx_, *brs_.skip_, count))) {
+        } else {
+          ObDatum *score_datums = MY_SPEC.filtered_tr_score_->locate_batch_datums(eval_ctx_);
+          const bool is_batch_score = MY_SPEC.filtered_tr_score_->is_batch_result();
+          bool saw_score = false;
+          double batch_min_score = 0.0;
+          for (int64_t i = 0; i < count; ++i) {
+            if (!brs_.skip_->at(i)) {
+              const ObDatum &d = is_batch_score ? score_datums[i] : score_datums[0];
+              if (!d.is_null()) {
+                const double s = d.get_double();
+                if (!saw_score || s < batch_min_score) {
+                  batch_min_score = s;
+                  saw_score = true;
+                }
+                if (static_cast<int64_t>(filtered_tr_topk_scores_.size()) < filtered_tr_topk_limit_) {
+                  filtered_tr_topk_scores_.push(s);
+                } else if (s > filtered_tr_topk_scores_.top()) {
+                  filtered_tr_topk_scores_.pop();
+                  filtered_tr_topk_scores_.push(s);
+                }
+              }
+            }
+          }
+          if (saw_score
+              && static_cast<int64_t>(filtered_tr_topk_scores_.size()) >= filtered_tr_topk_limit_
+              && batch_min_score < filtered_tr_topk_scores_.top()) {
+            filtered_tr_topk_done_ = true;
+          }
+          int64_t skipped_rows_count = MY_SPEC.filters_.empty()
+              ? 0 : brs_.skip_->accumulate_bit_cnt(count);
+          got_batch = true;
+          output_row_cnt_ += (count - skipped_rows_count);
+          input_row_cnt_ += (count - skipped_rows_count);
+        }
+      } else if (OB_SUCC(ret) && all_filtered) {
+        brs_.skip_->reset(count);
       }
     } else {
       // We need do filter first before do the limit.

@@ -2525,6 +2525,8 @@ int ObLogTableScan::get_text_retrieval_calc_exprs(ObTextRetrievalInfo &tr_info,
       && OB_FAIL(all_exprs.push_back(tr_info.topk_limit_expr_))) {
   } else if (nullptr != tr_info.topk_offset_expr_
       && OB_FAIL(all_exprs.push_back(tr_info.topk_offset_expr_))) {
+  } else if (nullptr != tr_info.filtered_topk_limit_expr_
+      && OB_FAIL(all_exprs.push_back(tr_info.filtered_topk_limit_expr_))) {
   }
   return ret;
 }
